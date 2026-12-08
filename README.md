@@ -1,24 +1,34 @@
 # EPFL Moodle Downloader
 
 Downloads everything from your EPFL Moodle courses to your PC: slides, PDFs,
-folders, assignment files, pages, links, and videos (uploaded to Moodle,
-YouTube, Vimeo, Zoom recordings, and more). Files are sorted by course and
-week. Each later run downloads only what's new or changed, so you can run it
-every week, or let Windows run it for you.
+folders, assignments with your submission and the teacher's feedback,
+announcements and forum posts, pages, links, and videos (uploaded to Moodle,
+MediaSpace behind Switch edu-ID, YouTube, Vimeo, Zoom recordings, and more).
+Files are sorted by course, week and type, with a clickable `index.html` per
+course. Each later run downloads only what's new or changed, and Windows can
+run it for you every week.
 
 ```
 D:\EPFL Courses\
-├── Analyse I\
+├── index.html                      ← all your courses
+├── Convex Optimization\
+│   ├── index.html                  ← every file of the course, searchable
 │   ├── 00 - General\
-│   │   └── syllabus.pdf
-│   ├── 01 - Week 1 - Limits\
-│   │   ├── lecture1.pdf
-│   │   ├── Exercises\ex1.pdf
-│   │   ├── Lecture recording [abc123].mp4
-│   │   └── Course website.url
-│   └── 02 - Week 2 - Derivatives\
+│   │   └── Documents\syllabus.pdf
+│   ├── 07 - 26 October - 1 November\
+│   │   ├── Slides\lecture7.pdf
+│   │   ├── Exercises\ex7.pdf
+│   │   ├── Solutions\ex7_sol.pdf
+│   │   ├── Videos\Lecture 7 [0_szgywwst].mp4
+│   │   ├── Assignments\Homework 3\
+│   │   │   ├── hw3.pdf
+│   │   │   ├── My submission\my_hw3.pdf
+│   │   │   └── Feedback\Feedback.html, annotated.pdf
+│   │   └── Links\Course website.url
+│   ├── Announcements\2026-11-14 - Exam room.html
+│   └── Forums\Q&A\2026-11-20 - Question on ex 3.html
 ├── Physique générale I\
-└── _Could not download.html    ← only if something failed
+└── _Could not download.html        ← only if something failed
 ```
 
 ---
@@ -53,9 +63,12 @@ Double-click `EPFL-Moodle-Downloader.exe`. A black window opens and asks:
 2. **EPFL password:** nothing is shown while you type. That's normal.
 3. **Download folder:** a folder picker opens. Choose where courses go.
 4. **Download videos too?** Press Enter for yes, or type `n` for no.
-5. **Run automatically every week?** Press Enter for yes (Monday 12:00).
+5. **Switch edu-ID email and password** (optional, see
+   [Videos behind Switch edu-ID](#videos-behind-switch-edu-id)). Press Enter
+   to skip.
 
-It then signs in and starts downloading. The first run can take a long
+It then signs in and opens the **course picker** (see below). Tick the
+courses you want and click **Start download**. The first run can take a long
 time if your courses have many videos. Leave the window open until it
 says **Done**.
 
@@ -67,10 +80,61 @@ says **Done**.
 
 ### 3. Every week after that
 
-Nothing to do. If you accepted the weekly task, Windows runs the program
-every Monday at 12:00. If the PC was off at that time, it runs at the next
+Nothing to do. If **Run automatically every week** is ticked in the
+course picker, Windows runs the program
+every Monday at 12:00, for the courses you ticked last time, without
+showing the picker. If the PC was off at that time, it runs at the next
 start-up. You can also double-click the `.exe` anytime to fetch the latest
 files right away.
+
+---
+
+## Choosing courses
+
+Every time you double-click the program, a window lists all your Moodle
+courses with a tick box each:
+
+- **Search** filters the list by name or course code.
+- **Select all**, **Select none**, **Only current courses** (unticks courses
+  that ended).
+- **Also download courses I'm added to later**: when a new semester starts,
+  new courses are ticked automatically (on by default).
+- **Download videos**, **announcements and forum posts**, **sort files by
+  type**: turn each on or off.
+- **Run automatically every [day] at [time]**: creates, changes or removes
+  the weekly task in Windows Task Scheduler. Ticked by default.
+
+Click **Start download** (or press Enter). Your choice is saved and the
+weekly automatic run uses it. **Cancel** closes the program without
+downloading.
+
+To skip the window: `EPFL-Moodle-Downloader.exe --no-gui` (uses the saved
+choice). `--course "Analyse"` also skips it and downloads only matching
+courses.
+
+### Folders by type
+
+Inside each week, files go into **Slides**, **Exercises**, **Solutions**,
+**Exams**, **Videos**, **Assignments**, **Pages**, **Links** or
+**Documents**, guessed from the activity and file names (for example
+"Tutorial 7 - Solutions" goes to Solutions). Files from earlier runs are
+moved into the new folders, not downloaded again. To keep everything flat
+in the week folder, untick **Sort files in each week by type** in the
+course picker.
+
+Each course folder has an **`index.html`**: open it in your browser to see
+every file by week and type, with a search box. The `index.html` in the
+download folder links all courses.
+
+### Assignments, announcements and forums
+
+- **Assignments:** the task files, **your own submission** (`My submission`)
+  and the **teacher's feedback** (`Feedback.html` with grade and comments,
+  plus any annotated files).
+- **Announcements and forums:** each discussion is saved as one HTML page
+  with all replies, and its attachments next to it. Only new or changed
+  discussions are fetched on later runs. Untick **Download announcements and
+  forum posts** in the picker to skip them.
 
 ---
 
@@ -79,7 +143,9 @@ files right away.
 | What | Where |
 |---|---|
 | Your courses | The download folder you chose |
-| Password and login token | Windows Credential Manager (encrypted by Windows) |
+| Password, edu-ID password and login token | Windows Credential Manager (encrypted by Windows) |
+| Course choice | `%APPDATA%\EPFLMoodleDownloader\config.json` |
+| Video-site logins (browser profile) | `%APPDATA%\EPFLMoodleDownloader\browser-profile\` |
 | Username and folder choice | `%APPDATA%\EPFLMoodleDownloader\config.json` |
 | Download history and log | `<download folder>\.moodle-downloader\` |
 | Failure report | `<download folder>\_Could not download.html` |
@@ -95,6 +161,10 @@ The program tries every video it can find:
 
 - videos uploaded to Moodle
 - YouTube links and embedded YouTube players
+- MediaSpace (mediaspace.epfl.ch) and other sites behind the SWITCHaai
+  "select your organisation" page and Switch edu-ID (see below)
+- Zoom recording links (zoom.us/rec/...), including EPFL ones that need
+  the EPFL sign-in
 - links to about 1800 other video sites (Vimeo, Zoom recordings,
   SwitchTube, direct `.mp4` links, and more)
 - any other link a teacher added: if the page contains a video, it's
@@ -106,7 +176,39 @@ that YouTube requires (Deno, downloaded once if Node or Deno isn't
 installed).
 
 To skip videos for one run: `EPFL-Moodle-Downloader.exe --no-videos`.
-To turn them off permanently, run `--setup` and answer `n`.
+To turn them off permanently, untick **Download videos** in the course picker.
+
+### Videos behind Switch edu-ID
+
+Some videos are on sites that first show a **Switch edu-ID Login** page
+("You are signing in to the service EPFL"). EPFL moved those sites from
+SWITCHaai to Switch edu-ID. For these links the program:
+
+1. opens the link in Edge (hidden),
+2. on the SWITCHaai "select your organisation" page, picks **EPFL** (or
+   Switch edu-ID if EPFL isn't listed),
+3. signs in with your saved Switch edu-ID email and password, or with your
+   EPFL login if the site sends you to the EPFL / Microsoft sign-in page,
+4. catches the video stream the page plays, and downloads it with the
+   browser's login cookies.
+
+If the hidden sign-in can't finish (no edu-ID password saved, a 2FA code,
+or a new consent page), a **visible browser window opens**. Sign in there
+and the download continues. The window waits up to 5 minutes. The browser
+keeps its own profile in `%APPDATA%\EPFLMoodleDownloader\browser-profile`,
+so the login is remembered for later runs as long as Switch edu-ID keeps you
+signed in.
+
+Your Switch edu-ID login is usually your email address and a password you
+chose on [eduid.ch](https://eduid.ch), which may differ from your EPFL
+(GASPAR) password. To save or change it:
+
+```
+EPFL-Moodle-Downloader.exe --eduid
+```
+
+Links that were saved as a shortcut (`.url`) before this feature existed
+are checked once more on the next run.
 
 ---
 
@@ -126,7 +228,8 @@ Common reasons:
 |---|---|
 | `Private video`, `Video unavailable` | The video was removed or made private. Nothing to fix on your side. |
 | `Sign in to confirm your age` / `you're not a bot` | YouTube wants a signed-in browser. Open the link and watch or download it manually. |
-| `HTTP Error 403` / `401` | The site needs a login the program doesn't have (for example, some MediaSpace or Zoom recordings). Open the link in your browser. |
+| `needs a Switch edu-ID login that didn't finish` | Double-click the program and sign in in the browser window that opens, or save your edu-ID login with `--eduid`. |
+| `HTTP Error 403` / `401` | The site needs a login the program doesn't have (for example, some Zoom recordings). Open the link in your browser. |
 | `Unable to connect`, timeouts | Network problem. It will retry next run. |
 | `could not read course` | Moodle refused access to that course, often an old or hidden course. |
 
@@ -139,13 +242,15 @@ folder:
 
 | Command | What it does |
 |---|---|
-| `EPFL-Moodle-Downloader.exe` | Download new files now |
+| `EPFL-Moodle-Downloader.exe` | Choose courses, then download new files |
+| `EPFL-Moodle-Downloader.exe --no-gui` | Download without the course picker (uses the saved choice) |
+| `EPFL-Moodle-Downloader.exe --eduid` | Save or change your Switch edu-ID email and password |
 | `EPFL-Moodle-Downloader.exe --setup` | Change username, password, folder or video choice |
 | `EPFL-Moodle-Downloader.exe --schedule FRI --at 18:30` | Run weekly on another day or time (MON … SUN) |
 | `EPFL-Moodle-Downloader.exe --unschedule` | Stop the weekly run |
 | `EPFL-Moodle-Downloader.exe --course "Analyse"` | Only courses whose name contains this text |
 | `EPFL-Moodle-Downloader.exe --no-videos` | Skip videos this time |
-| `EPFL-Moodle-Downloader.exe --show-browser` | Show the sign-in window (for troubleshooting) |
+| `EPFL-Moodle-Downloader.exe --show-browser` | Show the sign-in and video browser windows (for troubleshooting) |
 
 > **Moved the `.exe`?** The weekly task still points to the old location.
 > Run `EPFL-Moodle-Downloader.exe --schedule` once from the new place.
@@ -195,6 +300,9 @@ after `pip install -r requirements.txt`.
 moodle_downloader/
   app.py         first-run setup, options, weekly task
   auth.py        EPFL sign-in (gets a Moodle app token through Edge)
+  browser_video.py  videos behind Switch edu-ID / SAML login (Edge + yt-dlp)
+  gui.py         course picker window (courses, options, weekly task)
+  organize.py    type folders (Slides, Exercises...) and index.html pages
   api.py         Moodle web-service client
   downloader.py  walks courses, downloads files/videos, writes the report
   tools.py       ffmpeg and JavaScript runtime for video downloads

@@ -1,0 +1,202 @@
+"""Course picker window shown when the program starts.
+
+The choice is saved in config.json and reused by the weekly run:
+  selected_courses  ids of the ticked courses
+  known_courses     ids of every course seen in the picker
+  include_new       tick courses that appear later (new semester) by default
+"""
+import time
+
+
+def course_title(c: dict) -> str:
+    return c.get("fullname") or c.get("shortname") or str(c.get("id"))
+
+
+def is_selected(course: dict, cfg: dict) -> bool:
+    """The saved choice for one course. With no saved choice, every course is in."""
+    if "selected_courses" not in cfg:
+        return True
+    cid = course.get("id")
+    if cid in cfg.get("selected_courses", []):
+        return True
+    return cid not in cfg.get("known_courses", []) and cfg.get("include_new", True)
+
+
+def filter_courses(courses, cfg):
+    return [c for c in courses if is_selected(c, cfg)]
+
+
+def is_past(course: dict) -> bool:
+    end = course.get("enddate") or 0
+    return bool(end) and end < time.time() - 14 * 86400
+
+
+DAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def pick_courses(courses, cfg: dict, schedule_active: bool = None):
+    """Show the window. Returns the chosen courses (and updates cfg), or
+    None when the window is closed with Cancel. cfg["schedule"] holds the
+    weekly-run choice: {"enabled", "day", "at"}."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    courses = sorted(courses, key=lambda c: (is_past(c), course_title(c).lower()))
+    result = {"ok": False}
+
+    root = tk.Tk()
+    root.title("EPFL Moodle Downloader: choose courses")
+    root.geometry("660x720")
+    root.minsize(480, 400)
+    try:
+        root.attributes("-topmost", True)
+        root.after(800, lambda: root.attributes("-topmost", False))
+    except Exception:
+        pass
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("vista")
+    except Exception:
+        pass
+
+    top = ttk.Frame(root, padding=(12, 12, 12, 4))
+    top.pack(fill="x")
+    ttk.Label(top, text="Which courses should be downloaded / updated?",
+              font=("Segoe UI", 11, "bold")).pack(anchor="w")
+    ttk.Label(top, text="Your choice is remembered and used by the weekly automatic run.",
+              foreground="#555").pack(anchor="w", pady=(2, 8))
+
+    search_row = ttk.Frame(top)
+    search_row.pack(fill="x")
+    ttk.Label(search_row, text="Search:").pack(side="left")
+    query = tk.StringVar()
+    search = ttk.Entry(search_row, textvariable=query)
+    search.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+    # Scrollable list of check boxes.
+    mid = ttk.Frame(root, padding=(12, 4))
+    mid.pack(fill="both", expand=True)
+    canvas = tk.Canvas(mid, highlightthickness=1, highlightbackground="#ccc", background="white")
+    bar = ttk.Scrollbar(mid, orient="vertical", command=canvas.yview)
+    inner = tk.Frame(canvas, background="white")
+    inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    win = canvas.create_window((0, 0), window=inner, anchor="nw")
+    canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+    canvas.configure(yscrollcommand=bar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    bar.pack(side="right", fill="y")
+    canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+    canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
+    canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
+
+    rows = []  # (course, var, widget)
+    for c in courses:
+        var = tk.BooleanVar(value=is_selected(c, cfg))
+        label = course_title(c)
+        short = c.get("shortname")
+        if short and short.lower() not in label.lower():
+            label += f"  ({short})"
+        if is_past(c):
+            label += "   [ended]"
+        cb = tk.Checkbutton(inner, text=label, variable=var, anchor="w", justify="left",
+                            background="white", activebackground="#eef3fb",
+                            foreground="#888" if is_past(c) else "black",
+                            font=("Segoe UI", 10), wraplength=560)
+        rows.append((c, var, cb))
+
+    def refresh(*_):
+        q = query.get().strip().lower()
+        for c, var, cb in rows:
+            cb.pack_forget()
+        for c, var, cb in rows:
+            if not q or q in (course_title(c) + " " + (c.get("shortname") or "")).lower():
+                cb.pack(fill="x", padx=6, pady=1)
+        count.set(f"{sum(v.get() for _, v, _ in rows)} of {len(rows)} selected")
+
+    count = tk.StringVar()
+    query.trace_add("write", refresh)
+
+    def set_all(value, only_current=False):
+        q = query.get().strip().lower()
+        for c, var, cb in rows:
+            if q and q not in (course_title(c) + " " + (c.get("shortname") or "")).lower():
+                continue
+            var.set(value and not (only_current and is_past(c)))
+        refresh()
+
+    for _, var, _ in rows:
+        var.trace_add("write", lambda *a: count.set(f"{sum(v.get() for _, v, _ in rows)} of {len(rows)} selected"))
+
+    tools = ttk.Frame(root, padding=(12, 2))
+    tools.pack(fill="x")
+    ttk.Button(tools, text="Select all", command=lambda: set_all(True)).pack(side="left")
+    ttk.Button(tools, text="Select none", command=lambda: set_all(False)).pack(side="left", padx=6)
+    ttk.Button(tools, text="Only current courses", command=lambda: set_all(True, True)).pack(side="left")
+    ttk.Label(tools, textvariable=count, foreground="#555").pack(side="right")
+
+    opts = ttk.Frame(root, padding=(12, 6))
+    opts.pack(fill="x")
+    include_new = tk.BooleanVar(value=cfg.get("include_new", True))
+    videos = tk.BooleanVar(value=cfg.get("videos", True))
+    ttk.Checkbutton(opts, text="Also download courses I'm added to later (new semester)",
+                    variable=include_new).pack(anchor="w")
+    by_type = tk.BooleanVar(value=cfg.get("by_type", True))
+    forums = tk.BooleanVar(value=cfg.get("forums", True))
+    ttk.Checkbutton(opts, text="Download videos", variable=videos).pack(anchor="w")
+    ttk.Checkbutton(opts, text="Download announcements and forum posts (saved as HTML)",
+                    variable=forums).pack(anchor="w")
+    ttk.Checkbutton(opts, text="Sort files in each week by type (Slides, Exercises, Solutions, Videos...)",
+                    variable=by_type).pack(anchor="w")
+
+    sched = dict(cfg.get("schedule") or {})
+    if "enabled" not in sched:
+        # First time: on by default; after an older version: on if the task exists.
+        sched["enabled"] = bool(schedule_active) or "selected_courses" not in cfg
+    sched_row = ttk.Frame(root, padding=(12, 2))
+    sched_row.pack(fill="x")
+    sched_on = tk.BooleanVar(value=sched.get("enabled", True))
+    ttk.Checkbutton(sched_row, text="Run automatically every", variable=sched_on).pack(side="left")
+    day = tk.StringVar(value=DAY_NAMES[DAYS.index(sched.get("day", "MON"))] if sched.get("day", "MON") in DAYS
+                       else "Monday")
+    ttk.Combobox(sched_row, textvariable=day, values=DAY_NAMES, width=11, state="readonly").pack(side="left", padx=4)
+    ttk.Label(sched_row, text="at").pack(side="left")
+    at = tk.StringVar(value=sched.get("at", "12:00"))
+    ttk.Entry(sched_row, textvariable=at, width=6).pack(side="left", padx=4)
+    ttk.Label(sched_row, text="(Windows Task Scheduler)", foreground="#777").pack(side="left")
+
+    bottom = ttk.Frame(root, padding=12)
+    bottom.pack(fill="x")
+
+    def start(*_):
+        result["ok"] = True
+        root.destroy()
+
+    ttk.Button(bottom, text="Cancel", command=root.destroy).pack(side="right")
+    go = ttk.Button(bottom, text="Start download", command=start)
+    go.pack(side="right", padx=8)
+    root.bind("<Return>", start)
+    root.bind("<Escape>", lambda e: root.destroy())
+
+    refresh()
+    go.focus_set()
+    root.mainloop()
+
+    if not result["ok"]:
+        return None
+    chosen = [c for c, var, _ in rows if var.get()]
+    cfg["selected_courses"] = [c.get("id") for c in chosen]
+    cfg["known_courses"] = sorted({*cfg.get("known_courses", []), *(c.get("id") for c in courses)})
+    cfg["include_new"] = include_new.get()
+    cfg["videos"] = videos.get()
+    cfg["by_type"] = by_type.get()
+    cfg["forums"] = forums.get()
+    t = at.get().strip()
+    try:
+        hh, mm = (int(x) for x in t.split(":"))
+        t = f"{hh:02d}:{mm:02d}" if 0 <= hh < 24 and 0 <= mm < 60 else "12:00"
+    except ValueError:
+        t = "12:00"
+    cfg["schedule"] = {"enabled": sched_on.get(), "day": DAYS[DAY_NAMES.index(day.get())], "at": t}
+    return chosen

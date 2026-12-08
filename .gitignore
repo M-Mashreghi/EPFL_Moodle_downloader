@@ -14,3 +14,13 @@ _Could not download.html
 # Leftovers from updates
 update.b64
 update.zip
+
+# Never commit credentials, cookies or downloaded courses
+config.json
+*.cookies
+cookies*.txt
+browser-profile/
+.env
+*.log
+log.txt
+state.json

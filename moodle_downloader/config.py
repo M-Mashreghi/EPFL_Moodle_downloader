@@ -59,3 +59,27 @@ def clear_token() -> None:
         keyring.delete_password(KEYRING_SERVICE, TOKEN_KEY)
     except keyring.errors.PasswordDeleteError:
         pass
+
+
+# ---- Switch edu-ID (used by some video sites) ---------------------------
+EDUID_PREFIX = "__eduid__:"
+
+
+def get_eduid(cfg: dict):
+    """(email, password) for Switch edu-ID, or (None, None) if not set."""
+    user = cfg.get("eduid_username")
+    if not user:
+        return None, None
+    return user, keyring.get_password(KEYRING_SERVICE, EDUID_PREFIX + user)
+
+
+def set_eduid(cfg: dict, username: str, password: str) -> None:
+    cfg["eduid_username"] = username
+    keyring.set_password(KEYRING_SERVICE, EDUID_PREFIX + username, password)
+
+
+def browser_profile_dir() -> Path:
+    """Browser profile kept between runs, so video-site logins are remembered."""
+    d = app_dir() / "browser-profile"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
