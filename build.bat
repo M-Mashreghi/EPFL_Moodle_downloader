@@ -9,7 +9,7 @@ python -m pip install --upgrade pip || goto :error
 pip install -r requirements.txt pyinstaller || goto :error
 pyinstaller --noconfirm --onefile --console --name "EPFL-Moodle-Downloader" ^
   --collect-all playwright --collect-submodules yt_dlp --collect-all yt_dlp_ejs --collect-all imageio_ffmpeg ^
-  --hidden-import keyring.backends.Windows run.py || goto :error
+  --hidden-import keyring.backends.Windows --hidden-import tkinter --hidden-import tkinter.ttk run.py || goto :error
 copy /y dist\EPFL-Moodle-Downloader.exe . >nul
 echo.
 echo Built: %~dp0EPFL-Moodle-Downloader.exe

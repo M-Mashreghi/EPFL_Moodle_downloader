@@ -4,17 +4,20 @@ Layout:  <destination>/<Course name>/<NN - Section name>/<files>
 A state file in <destination>/.moodle-downloader/ remembers what was already
 downloaded, so each run only fetches new or changed items.
 """
+import hashlib
 import html
 import json
 import re
 import time
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import quote, urlparse, unquote
 
 import requests
 
 from .api import MoodleClient, MoodleError
+from .browser_video import BROWSER_UA, needs_login
 from .config import SITE
+from .organize import classify, write_course_index, write_root_index
 from .tools import ffmpeg_path, js_runtimes
 
 INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -31,9 +34,14 @@ MEDIA_EXT = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".wmv", ".flv", ".
 # yt-dlp errors that just mean "this page has no video", not a real failure.
 NO_VIDEO_RE = re.compile(r"Unsupported URL|No video formats found|does not contain|not a video|"
                          r"no suitable|Unable to extract", re.I)
+# Errors that may mean "you must sign in first".
+AUTH_RE = re.compile(r"HTTP Error 40[13]|login|log in|sign in|signin|authenticat|Unsupported URL|"
+                     r"Unable to extract|No video formats|Unable to download webpage", re.I)
+AUTH_HTTP_RE = re.compile(r"HTTP Error 40[13]|login required|requires? (?:a )?log", re.I)
+NOVIDEO_VERSION = 2
 
 SKIP_MODULES = {"forum", "quiz", "choice", "feedback", "chat", "survey", "lti", "workshop",
-                "data", "glossary", "wiki", "attendance", "questionnaire", "zoom", "bigbluebuttonbn"}
+                "data", "glossary", "wiki", "attendance", "questionnaire", "bigbluebuttonbn"}
 
 
 def safe_name(name: str, limit: int = 80) -> str:
@@ -129,8 +137,14 @@ class State:
 
 
 class Downloader:
-    def __init__(self, client: MoodleClient, dest: Path, log=print, videos: bool = True):
+    def __init__(self, client: MoodleClient, dest: Path, log=print, videos: bool = True, browser=None,
+                 by_type: bool = True, forums: bool = True):
         self.client = client
+        self.by_type = by_type  # Slides / Exercises / Solutions / ... folders inside each week
+        self.forums = forums  # announcements and forum discussions as HTML
+        self.section_dirs = set()
+        self.course_dirs = []  # (title, folder) for the index pages
+        self.browser = browser  # VideoBrowser for videos behind Switch edu-ID, or None
         self.dest = Path(dest)
         self.log = log
         self.videos = videos
@@ -151,6 +165,33 @@ class Downloader:
         self.log(f"    ! could not download {name}: {reason}\n      {url}")
 
     # ---- helpers -------------------------------------------------------
+    def typed(self, folder: Path, *names, kind: str = None) -> Path:
+        """The type folder (Slides, Exercises, ...) inside a week folder."""
+        if not self.by_type or folder not in self.section_dirs:
+            return folder
+        return folder / (kind or classify(*names))
+
+    def _relocate(self, key: str, folder: Path) -> None:
+        """Move an already-downloaded file to where it belongs now (e.g. after
+        switching to type folders), instead of downloading it again."""
+        prev = self.state.path_for(key)
+        if not prev or prev.parent == folder or not prev.exists():
+            return
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            target = self._unique_path(folder / prev.name, key)
+            prev.replace(target)
+        except OSError:
+            return
+        self.state.items[key]["path"] = str(target)
+        for d in (prev.parent, prev.parent.parent):
+            try:
+                if d != self.dest and d.is_relative_to(self.dest):
+                    d.rmdir()  # only if empty
+            except OSError:
+                break
+        self.log(f"    > {target.relative_to(self.dest)}")
+
     def _unique_path(self, path: Path, key: str) -> Path:
         previous = self.state.path_for(key)
         if previous and previous.parent == path.parent:
@@ -178,6 +219,7 @@ class Downloader:
     def download_file(self, url: str, folder: Path, filename: str, version) -> None:
         key = strip_token(url)
         if self.state.done(key, version):
+            self._relocate(key, folder)
             return
         if key in self.failures:
             return
@@ -205,7 +247,9 @@ class Downloader:
 
     def save_link(self, url: str, folder: Path, name: str) -> None:
         key = "link:" + url
+        folder = self.typed(folder, kind="Links")
         if self.state.done(key, 1):
+            self._relocate(key, folder)
             return
         folder.mkdir(parents=True, exist_ok=True)
         target = self._unique_path(folder / (safe_name(name, 100) + ".url"), key)
@@ -217,7 +261,11 @@ class Downloader:
     def download_direct(self, url: str, folder: Path) -> None:
         """A plain link to a video/audio file on another website."""
         key = "direct:" + url
-        if not self.videos or self.state.done(key, 1):
+        folder = self.typed(folder, kind="Videos")
+        if self.state.done(key, 1):
+            self._relocate(key, folder)
+            return
+        if not self.videos:
             return
         folder.mkdir(parents=True, exist_ok=True)
         name = unquote(urlparse(url).path.rsplit("/", 1)[-1]) or "video"
@@ -234,41 +282,23 @@ class Downloader:
             part.replace(target)
         except Exception as e:
             part.unlink(missing_ok=True)
+            if self.browser is not None and needs_login(url):
+                self.protected_video(url, folder, None, key, probe=False)
+                return
             self.fail(url, None, short_error(e))
             return
         self.state.mark(key, 1, target)
         self.stats["videos"] += 1
         self.log(f"    + {target.relative_to(self.dest)}")
 
-    def download_video(self, url: str, folder: Path, name: str = None, probe: bool = False) -> str:
-        """Download with yt-dlp. Returns "ok", "skipped", "novideo" or "failed".
-
-        probe=True is for links that may or may not contain a video: when
-        yt-dlp finds none, that is not reported as a failure."""
-        if not self.videos:
-            return "skipped"
-        m = YOUTUBE_RE.search(url)
-        if m:
-            url = f"https://www.youtube.com/watch?v={m.group(1)}"
-        key = f"yt:{m.group(1)}" if m else "video:" + url
-        if self.state.done(key, 1):
-            return "ok"
-        if key in self.tried:
-            return "failed"
-        self.tried.add(key)
-        if probe and self.state.done("novideo:" + url, 1):
-            return "novideo"
-        try:
-            from yt_dlp import YoutubeDL
-        except ImportError:
-            self.log("    ! yt-dlp is not installed, skipping video " + url)
-            return "skipped"
+    def _ytdlp(self, url: str, folder: Path, outname: str, extra: dict = None) -> str:
+        """Run yt-dlp on one URL. Returns the saved file path, or raises."""
+        from yt_dlp import YoutubeDL
         ffmpeg = ffmpeg_path()
         opts = {
             # Without ffmpeg, only single-file formats can be saved (often 360p on YouTube).
             "format": "bv*[height<=1080]+ba/b" if ffmpeg else "b[ext=mp4]/b",
-            "outtmpl": str(folder / ((safe_name(name, 80).replace("%", "%%") if name else "%(title).80B")
-                                     + " [%(id)s].%(ext)s")),
+            "outtmpl": str(folder / outname),
             "quiet": True, "no_warnings": True, "noprogress": True, "logger": _QuietLogger(),
             "noplaylist": True, "windowsfilenames": True,
             "merge_output_format": "mp4",
@@ -278,26 +308,63 @@ class Downloader:
         }
         if ffmpeg:
             opts["ffmpeg_location"] = ffmpeg
+        opts.update(extra or {})
+        folder.mkdir(parents=True, exist_ok=True)
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info is None:
+                raise RuntimeError("no video found")
+            if info.get("_type") == "playlist":
+                entries = [e for e in info.get("entries") or [] if e]
+                if not entries:
+                    raise RuntimeError("No video formats found")
+                info = entries[0]
+            path = ydl.prepare_filename(info)
+            if not Path(path).exists():
+                path = str(Path(path).with_suffix(".mp4"))
+        return path
+
+    def download_video(self, url: str, folder: Path, name: str = None, probe: bool = False) -> str:
+        """Download with yt-dlp. Returns "ok", "skipped", "novideo" or "failed".
+
+        probe=True is for links that may or may not contain a video: when
+        yt-dlp finds none, that is not reported as a failure. Links that
+        land on a login page (Switch edu-ID, EPFL) go through the browser."""
+        if not self.videos:
+            return "skipped"
+        m = YOUTUBE_RE.search(url)
+        if m:
+            url = f"https://www.youtube.com/watch?v={m.group(1)}"
+        key = f"yt:{m.group(1)}" if m else "video:" + url
+        folder = self.typed(folder, kind="Videos")
+        if self.state.done(key, 1):
+            self._relocate(key, folder)
+            return "ok"
+        if key in self.tried:
+            return "failed"
+        self.tried.add(key)
+        # Version 2: links checked before login support existed are checked once more.
+        if probe and self.state.done("novideo:" + url, NOVIDEO_VERSION):
+            return "novideo"
+        try:
+            import yt_dlp  # noqa: F401
+        except ImportError:
+            self.log("    ! yt-dlp is not installed, skipping video " + url)
+            return "skipped"
         if not probe:
             self.log(f"    downloading video {url}")
+        outname = ((safe_name(name, 80).replace("%", "%%") if name else "%(title).80B") + " [%(id)s].%(ext)s")
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            with YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if info is None:
-                    raise RuntimeError("no video found")
-                if info.get("_type") == "playlist":
-                    entries = [e for e in info.get("entries") or [] if e]
-                    if not entries:
-                        raise RuntimeError("No video formats found")
-                    info = entries[0]
-                path = ydl.prepare_filename(info)
-                if not Path(path).exists():
-                    path = str(Path(path).with_suffix(".mp4"))
+            path = self._ytdlp(url, folder, outname)
         except Exception as e:
             reason = short_error(e)
-            if probe and (NO_VIDEO_RE.search(reason) or re.search(r"HTTP Error 4\d\d|Unable to download webpage", reason)):
-                self.state.mark("novideo:" + url, 1, None)
+            no_video = probe and (NO_VIDEO_RE.search(reason) or
+                                  re.search(r"HTTP Error 4\d\d|Unable to download webpage", reason))
+            if not m and self.browser is not None and (AUTH_RE.search(reason) or no_video) \
+                    and (AUTH_HTTP_RE.search(reason) or needs_login(url)):
+                return self.protected_video(url, folder, name, key, probe)
+            if no_video:
+                self.state.mark("novideo:" + url, NOVIDEO_VERSION, None)
                 return "novideo"
             self.fail(url, name, reason)
             return "failed"
@@ -305,6 +372,48 @@ class Downloader:
         self.stats["videos"] += 1
         self.log(f"    + {Path(path).name}")
         return "ok"
+
+    def protected_video(self, url: str, folder: Path, name, key: str, probe: bool) -> str:
+        """A video behind Switch edu-ID / EPFL login: open it in the browser,
+        sign in, catch the video stream and download it with the cookies."""
+        self.log(f"    video behind a login page, opening it in the browser: {url}")
+        try:
+            cap = self.browser.fetch(url)
+        except Exception as e:
+            self.fail(url, name, f"could not open the browser: {short_error(e)}")
+            return "failed"
+        if cap.login_failed:
+            self.fail(url, name, "needs a Switch edu-ID login that didn't finish. Double-click the "
+                                 "program and sign in in the browser window that opens "
+                                 "(or run --eduid to save your edu-ID email and password).")
+            return "failed"
+        extra = {"http_headers": {"Referer": cap.final_url, "User-Agent": BROWSER_UA}}
+        if cap.cookie_file:
+            extra["cookiefile"] = str(cap.cookie_file)
+        title = name or cap.title or "video"
+        tag = hashlib.md5(url.encode()).hexdigest()[:8]
+        page_name = (safe_name(name, 80).replace("%", "%%") if name else "%(title).80B") + " [%(id)s].%(ext)s"
+        stream_name = safe_name(title, 80).replace("%", "%%") + f" [{tag}].%(ext)s"
+        tries = []
+        if cap.final_url != url and is_video_site(cap.final_url):
+            tries.append((cap.final_url, page_name))
+        tries += [(u, stream_name) for u in cap.candidates()]
+        last = "no video found on the page after signing in"
+        for u, outname in tries:
+            try:
+                path = self._ytdlp(u, folder, outname, extra)
+            except Exception as e:
+                last = short_error(e)
+                continue
+            self.state.mark(key, 1, path if Path(path).exists() else None)
+            self.stats["videos"] += 1
+            self.log(f"    + {Path(path).name}")
+            return "ok"
+        if probe and not tries:
+            self.state.mark("novideo:" + url, NOVIDEO_VERSION, None)
+            return "novideo"
+        self.fail(url, name, last)
+        return "failed"
 
     def from_html(self, text: str, folder: Path) -> None:
         """Videos and files embedded in descriptions, labels and pages."""
@@ -321,7 +430,7 @@ class Downloader:
             if url not in done:
                 done.add(url)
                 name = unquote(urlparse(url).path.rsplit("/", 1)[-1]) or "file"
-                self.download_file(url, folder, name, version="embedded")
+                self.download_file(url, self.typed(folder, name), name, version="embedded")
         iframes = {u for u in IFRAME_RE.findall(text)}
         for url in LINK_RE.findall(text):
             url = url.split("#")[0]
@@ -337,11 +446,14 @@ class Downloader:
                 self.download_video(url, folder, probe=True)
 
     # ---- modules -------------------------------------------------------
-    def handle_files(self, contents, folder: Path) -> None:
+    def handle_files(self, contents, folder: Path, sort_names=None) -> None:
+        """sort_names: activity name, to put each file in its type folder."""
         for c in contents or []:
             if c.get("type", "file") != "file" or not c.get("fileurl"):
                 continue
             sub = folder
+            if sort_names is not None:
+                sub = self.typed(folder, *sort_names, c.get("filename") or "")
             for part in (c.get("filepath") or "/").strip("/").split("/"):
                 if part:
                     sub = sub / safe_name(part)
@@ -357,10 +469,10 @@ class Downloader:
         description = mod.get("description") or ""
 
         if kind == "resource":
-            self.handle_files(contents, section_dir)
+            self.handle_files(contents, section_dir, sort_names=(name,))
             self.from_html(description, section_dir)
         elif kind == "folder":
-            self.handle_files(contents, section_dir / safe_name(name))
+            self.handle_files(contents, self.typed(section_dir, name) / safe_name(name))
         elif kind == "url":
             for c in contents:
                 link = c.get("fileurl")
@@ -385,7 +497,7 @@ class Downloader:
                     if result != "ok":
                         self.save_link(link, section_dir, name)
         elif kind == "page":
-            page_dir = section_dir / safe_name(name)
+            page_dir = self.typed(section_dir, kind="Pages") / safe_name(name)
             for c in contents:
                 if c.get("filename") == "index.html" and c.get("fileurl"):
                     self.download_file(c["fileurl"], page_dir, safe_name(name) + ".html",
@@ -397,15 +509,119 @@ class Downloader:
             self.from_html(description, section_dir)
         elif kind == "assign":
             a = assignments.get(mod.get("id"), {})
-            adir = section_dir / safe_name(name)
+            adir = self.typed(section_dir, kind="Assignments") / safe_name(name)
             self.handle_files(a.get("introattachments"), adir)
             self.handle_files(contents, adir)
             self.from_html(a.get("intro") or description, adir)
+            if a.get("id"):
+                self.assignment_feedback(a, adir)
         else:
             # Anything else that exposes files (e.g. video plugins, books).
             if any(c.get("type") == "file" for c in contents):
-                self.handle_files(contents, section_dir / safe_name(name))
+                self.handle_files(contents, self.typed(section_dir, name) / safe_name(name))
             self.from_html(description, section_dir)
+
+    # ---- assignments: own submission and teacher feedback --------------
+    def assignment_feedback(self, assignment: dict, adir: Path) -> None:
+        try:
+            status = self.client.submission_status(assignment["id"])
+        except Exception:
+            return
+        attempt = status.get("lastattempt") or {}
+        sub = attempt.get("submission") or attempt.get("teamsubmission") or {}
+        for plugin in sub.get("plugins") or []:
+            for area in plugin.get("fileareas") or []:
+                self.handle_files(area.get("files"), adir / "My submission")
+        fb = status.get("feedback") or {}
+        if not fb:
+            return
+        comments = []
+        for plugin in fb.get("plugins") or []:
+            for area in plugin.get("fileareas") or []:
+                self.handle_files(area.get("files"), adir / "Feedback")
+            for field in plugin.get("editorfields") or []:
+                if (field.get("text") or "").strip():
+                    comments.append(field["text"])
+        grade = fb.get("gradefordisplay") or (fb.get("grade") or {}).get("grade")
+        version = (fb.get("gradeddate") or (fb.get("grade") or {}).get("timemodified"), grade, len(comments))
+        key = f"feedback:{assignment['id']}"
+        target = adir / "Feedback" / "Feedback.html"
+        if self.state.done(key, version):
+            self._relocate(key, target.parent)
+            return
+        if not grade and not comments:
+            return
+        e = html.escape
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(fb.get("gradeddate") or time.time()))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            f"<!doctype html><meta charset=utf-8><title>Feedback</title>"
+            f"<body style=\"font-family:Segoe UI,sans-serif;max-width:860px;margin:24px auto\">"
+            f"<h2>{e(assignment.get('name') or 'Assignment')}</h2><p><b>Grade:</b> {grade or '-'}</p>"
+            f"<p style=color:#777>Graded {when}</p>" + "".join(f"<div>{c}</div><hr>" for c in comments),
+            encoding="utf-8")
+        existed = key in self.state.items
+        self.state.mark(key, version, target)
+        self.stats["updated" if existed else "new"] += 1
+        self.log(f"    {'~' if existed else '+'} {target.relative_to(self.dest)}")
+
+    # ---- forums and announcements --------------------------------------
+    def download_forums(self, courseid: int, course_dir: Path) -> None:
+        for forum in self.client.forums(courseid):
+            news = forum.get("type") == "news"
+            fname = forum.get("name") or "Forum"
+            fdir = course_dir / "Announcements" if news else course_dir / "Forums" / safe_name(fname, 60)
+            try:
+                discussions = self.client.discussions(forum["id"])
+            except MoodleError as e:
+                self.log(f"    ! could not read forum {fname}: {short_error(e)}")
+                continue
+            for d in discussions:
+                did = d.get("discussion") or d.get("id")
+                version = d.get("timemodified") or d.get("modified")
+                key = f"forum:{did}"
+                if self.state.done(key, version):
+                    continue
+                self.where = (self.where[0], fname, d.get("name") or d.get("subject") or "")
+                try:
+                    posts = self.client.posts(did)
+                except MoodleError as e:
+                    self.log(f"    ! could not read discussion {d.get('name')}: {short_error(e)}")
+                    continue
+                self.save_discussion(d, posts, fdir, key, version)
+
+    def save_discussion(self, d: dict, posts: list, fdir: Path, key: str, version) -> None:
+        e = html.escape
+        posts = sorted(posts, key=lambda p: p.get("time") or 0)
+        started = posts[0].get("time") if posts else d.get("created") or 0
+        subject = d.get("name") or d.get("subject") or "Discussion"
+        stem = safe_name(f"{time.strftime('%Y-%m-%d', time.localtime(started or 0))} - {subject}", 90)
+        att_dir = fdir / (stem + " files")
+        body = []
+        for p in posts:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.get("time") or 0))
+            atts = []
+            for a in p.get("attachments") or []:
+                if a.get("fileurl"):
+                    self.download_file(a["fileurl"], att_dir, a.get("filename") or "file",
+                                       (a.get("timemodified"), a.get("filesize")))
+                    atts.append(f"<li><a href=\"{quote(att_dir.name)}/{quote(safe_name(a.get('filename') or 'file', 120))}\">"
+                                f"{e(a.get('filename') or 'file')}</a></li>")
+            indent = "margin-left:28px;" if p.get("parent") else ""
+            body.append(f"<div style=\"{indent}border:1px solid #ddd;border-radius:8px;padding:10px 14px;margin:10px 0\">"
+                        f"<div style=\"color:#666;font-size:13px\"><b>{e(p.get('author') or '')}</b> · {when}</div>"
+                        f"<h3 style=\"margin:6px 0\">{e(p.get('subject') or '')}</h3>"
+                        f"<div>{p.get('message') or ''}</div>"
+                        + (f"<ul>{''.join(atts)}</ul>" if atts else "") + "</div>")
+        fdir.mkdir(parents=True, exist_ok=True)
+        target = self._unique_path(fdir / (stem + ".html"), key)
+        target.write_text(f"<!doctype html><meta charset=utf-8><title>{e(subject)}</title>"
+                          f"<body style=\"font-family:Segoe UI,sans-serif;max-width:900px;margin:24px auto\">"
+                          f"<h2>{e(subject)}</h2>" + "".join(body), encoding="utf-8")
+        existed = key in self.state.items
+        self.state.mark(key, version, target)
+        self.stats["updated" if existed else "new"] += 1
+        self.log(f"    {'~' if existed else '+'} {target.relative_to(self.dest)}")
 
     def page_videos(self, url: str, folder: Path, version) -> None:
         key = "pagescan:" + strip_token(url)
@@ -420,12 +636,29 @@ class Downloader:
             self.log(f"    ! could not read page {url}: {e}")
 
     # ---- top level -----------------------------------------------------
-    def run(self, only=None) -> dict:
-        info = self.client.site_info()
-        self.log(f"Signed in as {info.get('fullname')}.")
-        courses = self.client.courses(info["userid"])
-        courses.sort(key=lambda c: c.get("fullname", ""))
-        self.log(f"Found {len(courses)} courses.\n")
+    def run(self, only=None, courses=None) -> dict:
+        """only: name filters (--course). courses: the course list to walk
+        (already filtered by the course picker); default is all courses."""
+        if courses is None:
+            info = self.client.site_info()
+            self.log(f"Signed in as {info.get('fullname')}.")
+            courses = self.client.courses(info["userid"])
+            self.log(f"Found {len(courses)} courses.\n")
+        courses = sorted(courses, key=lambda c: c.get("fullname", ""))
+        try:
+            self._walk(courses, only)
+        finally:
+            if self.browser is not None:
+                self.browser.close()
+        self.state.save()
+        self.write_report()
+        try:
+            write_root_index(self.dest, self.course_dirs)
+        except OSError:
+            pass
+        return self.stats
+
+    def _walk(self, courses, only) -> None:
         for course in courses:
             title = course.get("fullname") or course.get("shortname") or str(course["id"])
             if only and not any(o.lower() in title.lower() for o in only):
@@ -443,6 +676,7 @@ class Downloader:
                 number = section.get("section", i)
                 sname = section.get("name") or ("General" if number == 0 else f"Week {number}")
                 section_dir = course_dir / safe_name(f"{number:02d} - {sname}", 70)
+                self.section_dirs.add(section_dir)
                 self.where = (title, sname, "Section description")
                 self.from_html(section.get("summary"), section_dir)
                 for mod in section.get("modules", []):
@@ -453,9 +687,18 @@ class Downloader:
                         self.fail(mod.get("url") or f"{SITE}/course/view.php?id={course['id']}",
                                   mod.get("name") or "item", short_error(e))
                 self.state.save()
-        self.state.save()
-        self.write_report()
-        return self.stats
+            if self.forums:
+                self.where = (title, "Forums", "")
+                try:
+                    self.download_forums(course["id"], course_dir)
+                except Exception as e:
+                    self.log(f"    ! could not read forums: {short_error(e)}")
+                self.state.save()
+            try:
+                write_course_index(course_dir, title, f"{SITE}/course/view.php?id={course['id']}")
+                self.course_dirs.append((title, course_dir))
+            except OSError as e:
+                self.log(f"    ! could not write index.html: {e}")
 
     REPORT = "_Could not download.html"
 

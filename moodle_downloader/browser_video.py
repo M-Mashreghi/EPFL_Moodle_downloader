@@ -1,0 +1,408 @@
+"""Videos behind a login page (Switch edu-ID, EPFL sign-in, SAML/Shibboleth).
+
+Some course videos live on sites that ask you to sign in through Switch
+edu-ID ("You are signing in to the service EPFL") before they show the
+video. yt-dlp alone can't get past that page. For those links we:
+
+1. open the link in a real browser (Edge) with a profile that is kept
+   between runs, so the login is remembered,
+2. sign in with the saved Switch edu-ID (or EPFL) credentials, or let you
+   finish the login in a visible window (2FA etc.),
+3. watch the network traffic for the video stream (.m3u8 / .mpd / .mp4),
+4. hand the stream URL, together with the browser's cookies, to yt-dlp.
+"""
+import re
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+
+from .auth import LoginError, _click_first, _fill_if_empty, _visible
+from .config import SITE, browser_profile_dir
+
+# Pages that are a login step, not the video itself.
+LOGIN_URL_RE = re.compile(
+    r"https?://(?:[\w.-]+\.)?(?:eduid\.ch|wayf\.switch\.ch|aai-logon\.[\w.-]+|"
+    r"tequila\.epfl\.ch|login\.microsoftonline\.com|login\.live\.com|"
+    r"idp\.[\w.-]+|[\w.-]*\.?aai\.[\w.-]+)(?:[/:?#]|$)"
+    r"|/Shibboleth\.sso/|/SWITCHaai/WAYF|/WAYF\?|/idp/profile/|/SAML2?/|SAMLRequest=|/saml/login|/simplesaml/", re.I)
+EDUID_RE = re.compile(r"https?://(?:[\w.-]+\.)?(?:eduid\.ch|wayf\.switch\.ch)(?:[/:?#]|$)", re.I)
+WAYF_RE = re.compile(r"https?://(?:wayf\.switch\.ch|[\w.-]*discovery[\w.-]*)/|/WAYF\b|/DS\b|/discovery", re.I)
+MS_RE = re.compile(r"https?://(?:login\.microsoftonline\.com|tequila\.epfl\.ch|login\.live\.com)", re.I)
+
+MANIFEST_RE = re.compile(r"\.(m3u8|mpd)(?:$|[?#])|/playManifest/(?!.*\.mp4)|/manifest(?:\.|/|$)|format=(?:m3u8|mpd)", re.I)
+MEDIA_PATH_RE = re.compile(r"\.(mp4|m4v|webm|mov|mkv|mp3|m4a)(?:$|[?#])", re.I)
+SEGMENT_RE = re.compile(r"\.(ts|m4s|aac)(?:$|[?#])|/seg[-_]?\d|/segment|/chunk|/frag", re.I)
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
+
+PLAY_BUTTONS = [".vjs-big-play-button", ".plyr__control--overlaid", "button.ytp-large-play-button",
+                ".largePlayBtn", ".playkit-pre-playback-play-button", "button[aria-label*='Play' i]",
+                "button[title*='Play' i]", "[class*='play-button' i]", "[class*='playButton' i]"]
+LOGIN_LINKS = ["a[href*='Shibboleth.sso' i]", "a[href*='/login' i]", "a[href*='sign_in' i]",
+               "a[href*='signin' i]", "button:has-text('Log in')", "button:has-text('Login')",
+               "a:has-text('Log in')", "a:has-text('Login')", "a:has-text('Connexion')",
+               "a:has-text('Anmelden')"]
+SUBMIT = ["#idSIButton9", "button[name='_eventId_proceed']", "input[name='_eventId_proceed']",
+          "#button-submit", "#button-proceed", "button[type=submit]", "input[type=submit]",
+          "#loginbutton", "#kc-login"]
+
+
+def is_login_url(url: str) -> bool:
+    return bool(url) and bool(LOGIN_URL_RE.search(url)) and not url.startswith(SITE)
+
+
+def needs_login(url: str) -> bool:
+    """Quick check without a browser: does this link send us to a login page?"""
+    try:
+        r = requests.get(url, headers={"User-Agent": BROWSER_UA}, timeout=25,
+                         allow_redirects=True, stream=True)
+        chain = [h.headers.get("location", "") for h in r.history] + [h.url for h in r.history] + [r.url]
+        if any(is_login_url(u) for u in chain):
+            return True
+        if r.status_code in (401, 403):
+            return True
+        ctype = r.headers.get("content-type", "")
+        if "html" in ctype:
+            body = r.raw.read(200_000, decode_content=True).decode("utf-8", "replace")
+            if re.search(r"SAMLRequest|eduid\.ch|Shibboleth\.sso|wayf\.switch\.ch", body, re.I):
+                return True
+        r.close()
+    except requests.RequestException:
+        return False
+    return False
+
+
+def write_cookie_file(cookies, path: Path) -> None:
+    """Netscape cookies.txt, the format yt-dlp reads."""
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in cookies:
+        domain = c.get("domain", "")
+        sub = "TRUE" if domain.startswith(".") else "FALSE"
+        expires = int(c.get("expires") or 0)
+        if expires < 0:
+            expires = 0
+        lines.append("\t".join([domain, sub, c.get("path", "/"), "TRUE" if c.get("secure") else "FALSE",
+                                str(expires), c.get("name", ""), c.get("value", "")]))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+class Capture:
+    def __init__(self, url):
+        self.url = url
+        self.final_url = url
+        self.title = ""
+        self.manifests = []  # stream manifests, in the order seen
+        self.files = {}  # direct media url -> size
+        self.cookie_file = None
+        self.login_failed = False
+
+    def candidates(self):
+        """URLs to try with yt-dlp, best first."""
+        out = []
+        masters = [m for m in self.manifests if not re.search(r"chunklist|/index_\d|_\d{3,4}p?\.m3u8", m, re.I)]
+        for m in masters + self.manifests:
+            if m not in out:
+                out.append(m)
+        for u, _ in sorted(self.files.items(), key=lambda kv: -(kv[1] or 0)):
+            if u not in out:
+                out.append(u)
+        return out
+
+
+class VideoBrowser:
+    """One browser for the whole run, opened only when a protected video
+    shows up. get_credentials(kind) returns (username, password) for
+    kind "eduid" or "epfl", or (None, None)."""
+
+    def __init__(self, get_credentials, log=print, show=False):
+        self.get_credentials = get_credentials
+        self.log = log
+        self.show = show
+        self._pw = None
+        self._ctx = None
+        self._headless = None
+        self.gave_up = False  # login failed even in a visible window: stop trying this run
+        self.tmp = Path(tempfile.mkdtemp(prefix="moodle-dl-"))
+
+    # ---- browser lifecycle -------------------------------------------
+    def _open(self, headless: bool):
+        if self._ctx is not None and self._headless == headless:
+            return self._ctx
+        self.close()
+        from playwright.sync_api import sync_playwright
+        import os
+        self._pw = sync_playwright().start()
+        profile = str(browser_profile_dir())
+        kwargs = dict(headless=headless, accept_downloads=False, viewport={"width": 1280, "height": 800})
+        custom = os.environ.get("MOODLE_DL_BROWSER")
+        errors = []
+        attempts = [{"executable_path": custom}] if custom else \
+            [{"channel": "msedge"}, {"channel": "chrome"}, {}]
+        for extra in attempts:
+            try:
+                self._ctx = self._pw.chromium.launch_persistent_context(profile, **kwargs, **extra)
+                break
+            except Exception as e:
+                errors.append(f"{extra or 'chromium'}: {str(e).splitlines()[0]}")
+        if self._ctx is None:
+            self.close()
+            raise LoginError("Could not start a browser (Edge or Chrome).\n" + "\n".join(errors))
+        self._headless = headless
+        return self._ctx
+
+    def close(self):
+        try:
+            if self._ctx is not None:
+                self._ctx.close()
+        except Exception:
+            pass
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            pass
+        self._ctx = self._pw = None
+
+    # ---- login ---------------------------------------------------------
+    def _choose_organisation(self, page, state: dict) -> bool:
+        """SWITCHaai WAYF / discovery page ("Select your organisation"): pick
+        EPFL, or Switch edu-ID when EPFL isn't listed, and continue."""
+        if not WAYF_RE.search(page.url):
+            return False
+        key = ("wayf", page.url.split("?")[0])
+        if state.get(key, 0) >= 3:
+            return True
+        state[key] = state.get(key, 0) + 1
+        js = r"""() => {
+            const prefer = [/epfl|lausanne|polytechnique f.d.rale de lausanne/i, /edu-?id/i];
+            for (const sel of document.querySelectorAll('select')) {
+                const opts = Array.from(sel.options).filter(o => o.value && !/^-/.test(o.value));
+                for (const re of prefer) {
+                    const o = opts.find(o => re.test(o.text) || re.test(o.value));
+                    if (o) {
+                        sel.value = o.value;
+                        sel.dispatchEvent(new Event('change', {bubbles: true}));
+                        for (const id of ['rememberForSession', 'rememberPermanent', 'rememberPermanently']) {
+                            const c = document.getElementById(id); if (c) c.checked = true;
+                        }
+                        const form = sel.form;
+                        const btn = form && (form.querySelector('[name=Select]') ||
+                                             form.querySelector('input[type=submit],button[type=submit],button:not([type])'));
+                        if (btn) { btn.click(); } else if (form) { form.submit(); }
+                        return o.text;
+                    }
+                }
+            }
+            // Newer discovery pages: a list of clickable organisations.
+            for (const re of [/epfl|lausanne/i, /edu-?id/i]) {
+                const el = Array.from(document.querySelectorAll('a, button, li, [role=option]'))
+                                .find(e => re.test(e.textContent || '') && (e.textContent || '').length < 120);
+                if (el) { el.click(); return el.textContent.trim(); }
+            }
+            return null;
+        }"""
+        try:
+            picked = page.evaluate(js)
+        except Exception:
+            picked = None
+        if picked:
+            self.log(f"    (organisation: {picked.strip()})")
+        else:
+            # A search box: type EPFL and take the first suggestion.
+            for sel in ["input[type=search]", "input[type=text]"]:
+                if _visible(page, sel):
+                    try:
+                        page.locator(sel).first.fill("EPFL")
+                        page.wait_for_timeout(800)
+                        page.keyboard.press("ArrowDown")
+                        page.keyboard.press("Enter")
+                    except Exception:
+                        pass
+                    break
+        page.wait_for_timeout(1500)
+        return True
+
+    def _login_step(self, page, state: dict) -> None:
+        if self._choose_organisation(page, state):
+            return
+        url = page.url
+        kind = "epfl" if MS_RE.search(url) else "eduid"
+        user, password = self.get_credentials(kind)
+
+        # Microsoft "Stay signed in?" and SAML consent pages.
+        if _visible(page, "#KmsiCheckboxField") or _visible(page, "#KmsiDescription"):
+            _click_first(page, ["#idSIButton9"])
+            return
+        user_sel = next((s for s in ["input[name=loginfmt]", "input#username", "input[name=username]",
+                                     "input[name=j_username]", "input[type=email]"] if _visible(page, s)), None)
+        pass_sel = next((s for s in ["input[name=passwd]", "input#password", "input[name=password]",
+                                     "input[name=j_password]", "input[type=password]"] if _visible(page, s)), None)
+        if (user_sel or pass_sel) and not user:
+            return  # nothing saved: the person types it in the visible window
+        if user_sel:
+            _fill_if_empty(page, user_sel, user)
+        if pass_sel and password:
+            _fill_if_empty(page, pass_sel, password)
+        key = (bool(user_sel), bool(pass_sel), url.split("?")[0])
+        if user_sel or pass_sel or state.get(key, 0) < 1:
+            if state.get(key, 0) < 2:
+                state[key] = state.get(key, 0) + 1
+                # "Remember me" boxes keep the edu-ID login for the next weekly run.
+                for box in ["input[name*='remember' i]", "input#rememberMe", "input[name='donotcache']"]:
+                    try:
+                        if _visible(page, box) and box != "input[name='donotcache']":
+                            page.locator(box).first.check(timeout=1000)
+                    except Exception:
+                        pass
+                _click_first(page, SUBMIT)
+
+    def _on_login_page(self, page) -> bool:
+        try:
+            if is_login_url(page.url):
+                return True
+            return _visible(page, "input[type=password]")
+        except Exception:
+            return False
+
+    # ---- capture -------------------------------------------------------
+    def capture(self, url: str, headless=None, timeout: int = 75) -> Capture:
+        if headless is None:
+            headless = not self.show
+        cap = Capture(url)
+        ctx = self._open(headless)
+        page = ctx.new_page()
+
+        def on_response(resp):
+            try:
+                u = resp.url
+                if u.startswith("blob:") or u.startswith("data:"):
+                    return
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if MANIFEST_RE.search(u) or "mpegurl" in ctype or "dash+xml" in ctype:
+                    if u not in cap.manifests:
+                        cap.manifests.append(u)
+                elif (ctype.startswith("video/") or ctype.startswith("audio/") or MEDIA_PATH_RE.search(u)) \
+                        and not SEGMENT_RE.search(u) and "mp2t" not in ctype:
+                    size = 0
+                    rng = resp.headers.get("content-range", "")
+                    if "/" in rng and rng.rsplit("/", 1)[1].isdigit():
+                        size = int(rng.rsplit("/", 1)[1])
+                    elif (resp.headers.get("content-length") or "").isdigit():
+                        size = int(resp.headers["content-length"])
+                    base = re.sub(r"([?&])(range|bytes)=[^&]*", r"\1", u)
+                    cap.files[base] = max(size, cap.files.get(base, 0))
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+        try:
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            except Exception:
+                pass
+            state = {}
+            deadline = time.time() + timeout
+            landed = None  # time we reached a non-login page
+            played = clicked_login = 0
+            while time.time() < deadline:
+                if page.is_closed():
+                    break
+                if self._on_login_page(page):
+                    landed = None
+                    try:
+                        self._login_step(page, state)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(800)
+                    continue
+                if landed is None:
+                    landed = time.time()
+                    try:
+                        page.wait_for_load_state("load", timeout=15000)
+                    except Exception:
+                        pass
+                self._collect_dom(page, cap)
+                waited = time.time() - landed
+                if cap.manifests or cap.files:
+                    if waited > 3:
+                        break
+                elif waited > 4 and played < 3:
+                    played += 1
+                    self._press_play(page)
+                elif waited > 10 and not clicked_login:
+                    clicked_login = 1
+                    _click_first(page, LOGIN_LINKS)  # a "log in to watch" button
+                    landed = None
+                elif waited > 25:
+                    break
+                page.wait_for_timeout(1000)
+
+            cap.final_url = page.url if not page.is_closed() else url
+            cap.login_failed = page.is_closed() or self._on_login_page(page)
+            try:
+                cap.title = page.title()
+            except Exception:
+                pass
+        finally:
+            try:
+                cookies = ctx.cookies()
+                cap.cookie_file = self.tmp / f"cookies-{int(time.time() * 1000)}.txt"
+                write_cookie_file(cookies, cap.cookie_file)
+            except Exception:
+                cap.cookie_file = None
+            try:
+                page.close()
+            except Exception:
+                pass
+        return cap
+
+    def _collect_dom(self, page, cap: Capture) -> None:
+        js = """() => Array.from(document.querySelectorAll('video, video source, audio, audio source'))
+                     .map(v => v.currentSrc || v.src).filter(s => s && /^https?:/.test(s))"""
+        for frame in page.frames:
+            try:
+                for u in frame.evaluate(js) or []:
+                    if MANIFEST_RE.search(u):
+                        if u not in cap.manifests:
+                            cap.manifests.append(u)
+                    else:
+                        cap.files.setdefault(u, 0)
+            except Exception:
+                continue
+
+    def _press_play(self, page) -> None:
+        for frame in page.frames:
+            try:
+                frame.evaluate("""() => { for (const v of document.querySelectorAll('video')) {
+                                     v.muted = true; const p = v.play(); if (p) p.catch(() => {}); } }""")
+            except Exception:
+                pass
+            for sel in PLAY_BUTTONS:
+                try:
+                    loc = frame.locator(sel).first
+                    if loc.count() and loc.is_visible():
+                        loc.click(timeout=1500)
+                        break
+                except Exception:
+                    continue
+
+    def fetch(self, url: str) -> Capture:
+        """Open the link, signing in if needed. Tries a hidden window first,
+        then a visible one where you can finish the login yourself."""
+        if self.gave_up:
+            cap = Capture(url)
+            cap.login_failed = True
+            return cap
+        cap = self.capture(url)
+        if cap.login_failed and self._headless:
+            self.log("    The video site needs a Switch edu-ID / EPFL login. Opening a browser window:")
+            self.log("    finish signing in there if it asks you anything (waiting up to 5 minutes).")
+            cap = self.capture(url, headless=False, timeout=300)
+            if cap.login_failed:
+                self.gave_up = True
+            else:
+                self.close()  # back to a hidden window for the next videos
+        return cap

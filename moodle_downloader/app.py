@@ -10,7 +10,9 @@ from pathlib import Path
 from . import config
 from .api import MoodleClient, InvalidToken
 from .auth import LoginError, token_via_browser, token_via_password
+from .browser_video import VideoBrowser
 from .downloader import Downloader
+from .gui import filter_courses, pick_courses
 
 TASK_NAME = "EPFL Moodle Downloader"
 
@@ -73,8 +75,28 @@ def setup(cfg: dict) -> dict:
     cfg["destination"] = ask_folder(cfg.get("destination"))
     ans = input("\nDownload YouTube and other videos too? [Y/n]: ").strip().lower()
     cfg["videos"] = ans not in ("n", "no")
+    if cfg["videos"]:
+        ask_eduid(cfg)
     config.save_config(cfg)
     return cfg
+
+
+def ask_eduid(cfg: dict) -> None:
+    """Switch edu-ID login, for videos on sites that ask for it."""
+    print("\nSome course videos are on sites that ask you to sign in with Switch edu-ID.")
+    print("Save your edu-ID login so they download on their own? (Press Enter to skip;")
+    print("a browser window will then ask you to sign in when such a video appears.)")
+    current = cfg.get("eduid_username", "")
+    email = input(f"Switch edu-ID email{f' [{current}]' if current else ''}: ").strip() or current
+    cfg["eduid_asked"] = True
+    if not email:
+        return
+    password = getpass.getpass("Switch edu-ID password (hidden while typing; "
+                               "Enter = same as EPFL password): ")
+    if not password:
+        password = config.get_password(cfg.get("username", "")) or ""
+    config.set_eduid(cfg, email, password)
+    print("Saved.")
 
 
 def get_client(cfg: dict, show_browser: bool = False) -> MoodleClient:
@@ -156,6 +178,24 @@ def install_schedule(day: str = "MON", at: str = "12:00") -> None:
         print("Could not create the weekly task:", (result.stderr or result.stdout).strip())
 
 
+def schedule_exists() -> bool:
+    try:
+        r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME], capture_output=True, text=True)
+        return r.returncode == 0
+    except OSError:
+        return False
+
+
+def apply_schedule(cfg: dict, before: dict) -> None:
+    """Create, change or remove the weekly task to match the picker."""
+    s = cfg.get("schedule") or {}
+    if s.get("enabled"):
+        if s != before or not schedule_exists():
+            install_schedule(s.get("day", "MON"), s.get("at", "12:00"))
+    elif before.get("enabled", True) and schedule_exists():
+        remove_schedule()
+
+
 def remove_schedule() -> None:
     r = subprocess.run(["schtasks", "/Delete", "/F", "/TN", TASK_NAME], capture_output=True, text=True)
     print("Weekly task removed." if r.returncode == 0 else (r.stderr or r.stdout).strip())
@@ -173,6 +213,8 @@ def main(argv=None) -> int:
     p.add_argument("--course", action="append", help="only courses whose name contains this text")
     p.add_argument("--no-videos", action="store_true", help="skip YouTube and other videos")
     p.add_argument("--show-browser", action="store_true", help="show the login browser window")
+    p.add_argument("--no-gui", action="store_true", help="don't show the course picker window")
+    p.add_argument("--eduid", action="store_true", help="save or change your Switch edu-ID login")
     args = p.parse_args(argv)
 
     interactive = not args.auto
@@ -181,9 +223,18 @@ def main(argv=None) -> int:
     try:
         if args.unschedule:
             remove_schedule()
+            cfg["schedule"] = {**(cfg.get("schedule") or {}), "enabled": False}
+            config.save_config(cfg)
             return 0
         if args.schedule:
             install_schedule(args.schedule.upper()[:3], args.at)
+            cfg["schedule"] = {"enabled": True, "day": args.schedule.upper()[:3], "at": args.at}
+            config.save_config(cfg)
+            return 0
+
+        if args.eduid:
+            ask_eduid(cfg)
+            config.save_config(cfg)
             return 0
 
         first_run = not config.is_configured(cfg)
@@ -192,20 +243,54 @@ def main(argv=None) -> int:
                 print("Not set up yet. Run the program once by double-clicking it.")
                 return 2
             cfg = setup(cfg)
+        elif interactive and cfg.get("videos", True) and not cfg.get("eduid_asked"):
+            ask_eduid(cfg)  # once, for people who set up before edu-ID support
+            config.save_config(cfg)
 
         dest = Path(cfg["destination"])
         dest.mkdir(parents=True, exist_ok=True)
         log.open(dest)
         client = get_client(cfg, show_browser=args.show_browser)
 
-        if first_run and interactive:
+        info = client.site_info()
+        log(f"Signed in as {info.get('fullname')}.")
+        courses = client.courses(info["userid"])
+        gui_done = False
+        if interactive and not args.no_gui and not args.course:
+            before = dict(cfg.get("schedule") or {})
+            try:
+                chosen = pick_courses(courses, cfg, schedule_active=schedule_exists())
+                gui_done = True
+            except Exception as e:  # no display / Tk missing: fall back to the saved choice
+                log(f"(Course picker unavailable: {e}; using the saved choice.)")
+                chosen = filter_courses(courses, cfg)
+            else:
+                if chosen is None:
+                    log("Cancelled.")
+                    return 0
+                config.save_config(cfg)
+                apply_schedule(cfg, before)
+        elif args.course:
+            chosen = courses  # --course does its own filtering
+        else:
+            chosen = filter_courses(courses, cfg)
+        if first_run and interactive and not gui_done:
             ans = input("\nRun automatically every week (Monday 12:00)? [Y/n]: ").strip().lower()
             if ans not in ("n", "no"):
                 install_schedule()
-            print()
+        log(f"Found {len(courses)} courses, downloading {len(chosen)}.\n")
 
         videos = cfg.get("videos", True) and not args.no_videos
-        stats = Downloader(client, dest, log=log, videos=videos).run(only=args.course)
+
+        def credentials(kind):
+            if kind == "epfl":
+                return cfg["username"], config.get_password(cfg["username"])
+            return config.get_eduid(cfg)
+
+        browser = VideoBrowser(credentials, log=log, show=args.show_browser) if videos else None
+        stats = Downloader(client, dest, log=log, videos=videos, browser=browser,
+                           by_type=cfg.get("by_type", True), forums=cfg.get("forums", True)).run(
+            only=args.course, courses=chosen)
         log(f"\nDone: {stats['new']} new files, {stats['updated']} updated, "
             f"{stats['videos']} videos, {stats['links']} links, {stats['failed']} failed.")
         log(f"Saved in {dest}")
