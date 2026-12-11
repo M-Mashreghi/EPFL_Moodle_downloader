@@ -49,9 +49,10 @@ DAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
-def pick_courses(courses, cfg: dict, schedule_active: bool = None):
+def pick_courses(courses, cfg: dict, schedule_active: bool = None, unil_status: str = "ok"):
     """Show the window. Returns the chosen courses (and updates cfg), or
-    None when the window is closed with Cancel. cfg["schedule"] holds the
+    None when the window is closed with Cancel, or "unil" when the person
+    asks to (re)connect UNIL Moodle (then the caller signs in and calls again). cfg["schedule"] holds the
     weekly-run choice: {"enabled", "day", "at"}."""
     import tkinter as tk
     from tkinter import ttk
@@ -158,6 +159,22 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None):
     for _, var, _ in rows:
         var.trace_add("write", lambda *a: count.set(f"{sum(v.get() for _, v, _ in rows)} of {len(rows)} selected"))
 
+    if unil_status != "ok":
+        # UNIL Moodle is off or its sign-in failed: say so, with a button.
+        ubox = ttk.Frame(root, padding=(12, 2))
+        ubox.pack(fill="x")
+        off = unil_status == "off"
+        text = ("UNIL Moodle (moodle.unil.ch) is not connected." if off
+                else "UNIL Moodle: " + unil_status)
+        ttk.Label(ubox, text=text, foreground="#555" if off else "#b00", wraplength=440,
+                  justify="left").pack(side="left", fill="x", expand=True)
+
+        def add_unil():
+            result["unil"] = True
+            root.destroy()
+        ttk.Button(ubox, text="Add UNIL courses" if off else "Sign in to UNIL again",
+                   command=add_unil).pack(side="right")
+
     tools = ttk.Frame(root, padding=(12, 2))
     tools.pack(fill="x")
     ttk.Button(tools, text="Select all", command=lambda: set_all(True)).pack(side="left")
@@ -218,6 +235,8 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None):
     go.focus_set()
     root.mainloop()
 
+    if result.get("unil"):
+        return "unil"
     if not result["ok"]:
         return None
     chosen = [c for c, var, _ in rows if var.get()]
