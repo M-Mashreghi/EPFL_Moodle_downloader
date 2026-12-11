@@ -484,7 +484,9 @@ class VideoBrowser:
                 m = TOKEN_RE.search(text)
                 if m:
                     found["raw"] = m.group(1)
+                    debug("    [unil] got the app token (" + m.group(0).split("://")[0] + "://)")
 
+        debug = getattr(self.log, "debug", None) or (lambda m: None)
         ctx = self._open(headless)
         page = ctx.new_page()
         page.on("request", lambda r: check(r.url))
@@ -492,7 +494,20 @@ class VideoBrowser:
         page.on("response", lambda r: check(r.headers.get("location")))
         page.on("framenavigated", lambda f: check(f.url))
         self.prefer_eduid = False  # pick EPFL, not Switch edu-ID
-        debug = getattr(self.log, "debug", None) or (lambda m: None)
+
+        def probe():
+            """Ask Moodle for the app link directly, with the browser's cookies,
+            and read where it redirects: works even when the browser does not
+            report the final jump to the app."""
+            try:
+                r = ctx.request.get(launch, max_redirects=0, timeout=20000)
+                loc = r.headers.get("location") or ""
+                check(loc)
+                if "raw" not in found and "html" in (r.headers.get("content-type") or ""):
+                    check(r.text())
+                debug(f"    [unil] direct check: {r.status} -> {re.sub(r'token=.*', 'token=...', loc)[:80]}")
+            except Exception as e:
+                debug(f"    [unil] direct check failed: {e}")
 
         def reopen(why):
             debug(f"    [unil] {why}: opening the Moodle app link again")
@@ -505,7 +520,7 @@ class VideoBrowser:
             reopen("start")
             state = {}
             deadline = time.time() + timeout
-            last_url, since, reopened = None, time.time(), 0
+            last_url, since, reopened, probed = None, time.time(), 0, 0.0
             while "raw" not in found and time.time() < deadline and not page.is_closed():
                 try:
                     url = page.url
@@ -513,6 +528,13 @@ class VideoBrowser:
                         debug("    [unil] page: " + re.sub(r"[?#].*", "", url))
                         last_url, since = url, time.time()
                     stuck = time.time() - since
+                    if stuck > 6 and time.time() - probed > 6 and not (
+                            WAYF_RE.search(url) or _visible(page, "input[type=password]")
+                            or _visible(page, "input[type=email]")):
+                        probed = time.time()
+                        probe()
+                        if "raw" in found:
+                            break
                     if url.startswith(site) and "/login/" in url:
                         # Moodle's own login page: the "AAI | SWITCH edu-ID" button.
                         key = ("moodle-login", url.split("?")[0])
@@ -524,13 +546,7 @@ class VideoBrowser:
                     elif self._on_login_page(page) or WAYF_RE.search(url):
                         typing = _visible(page, "input[type=password]") or _visible(page, "input[type=email]") \
                             or _visible(page, "input[type=text]") or _visible(page, "input[inputmode=numeric]")
-                        if not typing and stuck > 8:
-                            # A blank page that should send us back to Moodle
-                            # (the SAML "post" page): submit its form ourselves.
-                            page.evaluate("""() => { const i = document.querySelector(
-                                'form input[name=SAMLResponse], form input[name=RelayState]');
-                                if (i && i.form) i.form.submit(); }""")
-                        if not typing and stuck > 20 and reopened < 3:
+                        if not typing and stuck > 30 and reopened < 3:
                             # Still stuck after the password: the sign-in itself is
                             # done (the Switch session exists), so start over from
                             # the app link; it now goes straight through.
@@ -542,13 +558,13 @@ class VideoBrowser:
                     elif url.startswith(site) and "launch.php" not in url and stuck > 6 and reopened < 3:
                         # Signed in, but Moodle sent us to its home page instead of
                         # the app link (it forgot where we were going).
-                        if not _click_first(page, [f"a[href^='{SCHEME}://']",
+                        if not _click_first(page, [f"a[href^='{SCHEME}://']", "a[href*='://token=']",
                                                    "a[href*='launch.php'][href*='confirmed']"]):
                             reopened += 1
                             reopen("landed on Moodle")
                             last_url = None
                     else:
-                        _click_first(page, [f"a[href^='{SCHEME}://']", "a[href*='launch.php'][href*='confirmed']"])
+                        _click_first(page, [f"a[href^='{SCHEME}://']", "a[href*='://token=']", "a[href*='launch.php'][href*='confirmed']"])
                 except Exception:
                     pass
                 try:
