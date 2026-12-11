@@ -19,7 +19,9 @@ import requests
 from .config import SITE
 
 SCHEME = "epflmoodledl"
-TOKEN_RE = re.compile(re.escape(SCHEME) + r"://token=([A-Za-z0-9+/=_%-]+)")
+# We ask for our own scheme, but a site can force its own app's scheme
+# (moodlemobile://, a branded app...), so take the token from any of them.
+TOKEN_RE = re.compile(r"\b(?!https?://)[a-z][a-z0-9+.-]*://token=([A-Za-z0-9+/=_%-]+)", re.I)
 
 
 class LoginError(Exception):
@@ -137,7 +139,7 @@ def _login_step(page, username: str, password: str, state: dict) -> None:
         return
 
     # Moodle may ask to confirm opening the app; the link itself has the token.
-    _click_first(page, [f"a[href^='{SCHEME}://']", "a[href*='launch.php'][href*='confirmed']"])
+    _click_first(page, [f"a[href^='{SCHEME}://']", "a[href*='://token=']", "a[href*='launch.php'][href*='confirmed']"])
 
 
 def _launch_browser(p, headless: bool):
