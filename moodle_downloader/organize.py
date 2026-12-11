@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 CATEGORIES = ["Slides", "Exercises", "Solutions", "Exams", "Videos", "Assignments",
-              "Pages", "Links", "Documents"]
+              "Pages", "Links", "Websites", "Documents"]
 
 SOLUTION_RE = re.compile(r"solution|corrig|l(?:ö|oe)sung|\bsols?\b|_sols?\b|answers?\b|r[ée]ponses?|correction", re.I)
 EXAM_RE = re.compile(r"exam|midterm|final\b|quiz|partiel|pr(?:ü|ue)fung|\btest\b", re.I)
@@ -38,7 +38,8 @@ def classify(*names: str) -> str:
 
 ICONS = {".pdf": "📄", ".url": "🔗", ".html": "🌐", ".zip": "🗜️", ".mp4": "🎬", ".webm": "🎬",
          ".mkv": "🎬", ".mp3": "🎧", ".m4a": "🎧", ".ipynb": "📓", ".py": "🐍", ".pptx": "📊",
-         ".ppt": "📊", ".docx": "📝", ".doc": "📝", ".xlsx": "📈", ".csv": "📈"}
+         ".ppt": "📊", ".docx": "📝", ".doc": "📝", ".xlsx": "📈", ".csv": "📈",
+         ".mhtml": "🗄️", ".md": "📃"}
 
 STYLE = """<style>
 body{font-family:Segoe UI,system-ui,sans-serif;margin:24px auto;max-width:980px;color:#222;padding:0 16px}
@@ -74,15 +75,18 @@ def _files(folder: Path):
                   key=lambda p: str(p.relative_to(folder)).lower())
 
 
-def write_course_index(course_dir: Path, title: str, url: str) -> None:
+def write_course_index(course_dir: Path, title: str, url: str, root: str = "../index.html") -> None:
     if not course_dir.is_dir():
         return
     e = html.escape
     parts = [f"<!doctype html><meta charset=utf-8><title>{e(title)}</title>{STYLE}{SEARCH_JS}",
              f"<h1>{e(title)}</h1><p class=muted><a href=\"{e(url)}\">Open on Moodle</a> · "
              f"updated {time.strftime('%Y-%m-%d %H:%M')} · "
-             f"<a href=\"../index.html\">all courses</a></p>",
+             f"<a href=\"{root}\">all courses</a></p>",
              "<input placeholder=\"Search files…\" oninput=\"f(this.value)\">"]
+    if (course_dir / "Course page.html").exists():
+        parts.insert(2, "<p>📃 <a href=\"Course page.html\"><b>Course page</b></a> "
+                        "<span class=muted>all the text written on the Moodle page, week by week</span></p>")
     sections = sorted(d for d in course_dir.iterdir() if d.is_dir() and not d.name.startswith("."))
     loose = [p for p in course_dir.iterdir() if p.is_file() and p.name != "index.html"]
     for i, sec in enumerate(sections):
@@ -116,20 +120,32 @@ def write_course_index(course_dir: Path, title: str, url: str) -> None:
     (course_dir / "index.html").write_text("\n".join(parts), encoding="utf-8")
 
 
-def write_root_index(dest: Path, courses) -> None:
-    """courses: list of (title, folder)."""
+def _course_list(folder: Path, found: dict, prefix: str = "") -> list:
+    out = []
+    for d in sorted(folder.iterdir(), key=lambda d: found.get(d, d.name).lower()):
+        if d.is_dir() and (d / "index.html").exists():
+            n = sum(1 for p in d.rglob("*") if p.is_file()) - 1
+            out.append(f"<li>📚 <a href=\"{prefix}{quote(d.name)}/index.html\">{html.escape(found.get(d, d.name))}</a>"
+                       f"<span class=size>{n} files</span></li>")
+    return out
+
+
+def write_root_index(dest: Path, courses, groups=(("UNIL", "UNIL"),)) -> None:
+    """courses: list of (title, folder). Courses of other Moodle sites live
+    in a subfolder (e.g. UNIL) and get their own heading."""
     e = html.escape
-    parts = [f"<!doctype html><meta charset=utf-8><title>My EPFL courses</title>{STYLE}",
-             f"<h1>My EPFL courses</h1><p class=muted>updated {time.strftime('%Y-%m-%d %H:%M')}</p><ul>"]
-    found = {folder.name: title for title, folder in courses}
-    courses = [(found.get(d.name, d.name), d) for d in dest.iterdir()
-               if d.is_dir() and (d / "index.html").exists()]
-    for title, folder in sorted(courses):
-        if (folder / "index.html").exists():
-            n = sum(1 for p in folder.rglob("*") if p.is_file()) - 1
-            parts.append(f"<li>📚 <a href=\"{quote(folder.name)}/index.html\">{e(title)}</a>"
-                         f"<span class=size>{n} files</span></li>")
-    parts.append("</ul>")
+    parts = [f"<!doctype html><meta charset=utf-8><title>My courses</title>{STYLE}",
+             f"<h1>My courses</h1><p class=muted>updated {time.strftime('%Y-%m-%d %H:%M')}</p>"]
+    found = {folder: title for title, folder in courses}
+    extra = [(label, dest / sub) for label, sub in groups if (dest / sub).is_dir()]
+    main = _course_list(dest, found)
+    if extra:
+        parts.append("<h2>EPFL</h2>")
+    parts += ["<ul>", *main, "</ul>"]
+    for label, folder in extra:
+        items = _course_list(folder, found, quote(folder.name) + "/")
+        if items:
+            parts += [f"<h2>{e(label)}</h2>", "<ul>", *items, "</ul>"]
     report = dest / "_Could not download.html"
     if report.exists():
         parts.append(f"<p>⚠️ <a href=\"{quote(report.name)}\">Some items could not be downloaded</a></p>")

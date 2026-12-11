@@ -1,6 +1,7 @@
 # EPFL Moodle Downloader
 
-Downloads everything from your EPFL Moodle courses to your PC: slides, PDFs,
+Downloads everything from your EPFL Moodle courses (and, if you want, your
+UNIL Moodle courses) to your PC: slides, PDFs,
 folders, assignments with your submission and the teacher's feedback,
 announcements and forum posts, pages, links, and videos (uploaded to Moodle,
 MediaSpace behind Switch edu-ID, YouTube, Vimeo, Zoom recordings, and more).
@@ -25,9 +26,13 @@ D:\EPFL Courses\
 │   │   │   ├── My submission\my_hw3.pdf
 │   │   │   └── Feedback\Feedback.html, annotated.pdf
 │   │   └── Links\Course website.url
+│   │   ├── Websites\Course website\  ← saved copy of a linked site
+│   ├── Course page.html / .md      ← all the text written on the Moodle page
 │   ├── Announcements\2026-11-14 - Exam room.html
 │   └── Forums\Q&A\2026-11-20 - Question on ex 3.html
 ├── Physique générale I\
+├── UNIL\                           ← UNIL Moodle courses, same layout
+│   └── Droit des contrats\
 └── _Could not download.html        ← only if something failed
 ```
 
@@ -63,7 +68,9 @@ Double-click `EPFL-Moodle-Downloader.exe`. A black window opens and asks:
 2. **EPFL password:** nothing is shown while you type. That's normal.
 3. **Download folder:** a folder picker opens. Choose where courses go.
 4. **Download videos too?** Press Enter for yes, or type `n` for no.
-5. **Switch edu-ID email and password** (optional, see
+5. **UNIL courses too?** Type `y` if you also have courses on
+   [moodle.unil.ch](https://moodle.unil.ch) (see [UNIL Moodle](#unil-moodle)).
+6. **Switch edu-ID email and password** (optional, see
    [Videos behind Switch edu-ID](#videos-behind-switch-edu-id)). Press Enter
    to skip.
 
@@ -136,6 +143,62 @@ download folder links all courses.
   discussions are fetched on later runs. Untick **Download announcements and
   forum posts** in the picker to skip them.
 
+### UNIL Moodle
+
+If you also follow courses at UNIL, the program downloads them from
+[moodle.unil.ch](https://moodle.unil.ch) too. UNIL Moodle signs you in with
+the **AAI | SWITCH edu-ID** button, so the program uses your saved
+**Switch edu-ID** email and password (the same edu-ID you use for EPFL).
+
+- Turn it on: answer `y` to "Download UNIL courses too?" (asked once), or
+  run `EPFL-Moodle-Downloader.exe --unil`. Turn it off with `--no-unil`.
+- UNIL courses appear in the course picker under their own **UNIL Moodle**
+  heading, below the EPFL ones, and are saved in a `UNIL` folder inside your
+  download folder, with the same week and type folders as EPFL courses.
+- The first sign-in runs in a hidden window. If edu-ID asks for something
+  the program can't answer (for example a two-step code), a browser window
+  opens after about two minutes: finish signing in there. The login is then
+  remembered for the weekly runs.
+- If UNIL sign-in fails, EPFL courses are still downloaded and UNIL is tried
+  again on the next run.
+
+### Text on the course page
+
+Teachers often write instructions straight on the Moodle page: week
+summaries, text blocks (labels), descriptions under activities, Page
+resources, quiz and forum introductions. All of it is saved in each course
+folder as:
+
+- **`Course page.html`**: the whole course page, week by week, in the same
+  order as on Moodle, with pictures and links pointing to the downloaded
+  files and saved websites. The course's `index.html` links to it at the top.
+- **`Course page.md`**: the same text as plain Markdown, easy to search.
+
+It is rewritten only when something on the page changed. Untick **Save the
+text of each course page** in the picker to skip it.
+
+### Linked websites
+
+Websites that courses link to (link activities and links written in the
+text) may go offline after the semester, so the program keeps a copy in the
+week's `Websites` folder:
+
+- `<Name>.mhtml`: the page as Edge shows it, with its pictures and layout,
+  in a single file. Double-click to open it in Edge, even offline.
+- `<Name>.md`: the page's text, with headings, lists and links.
+- `pages\`: up to 6 sub-pages of the same site (only pages in the same
+  folder of the same server, never the whole site, and never for big sites
+  like Wikipedia or GitHub).
+- `files\`: documents those pages link to on the same server (PDF, slides,
+  notebooks...), up to 40 per site and 300 MB per file.
+
+A link that is itself a document (for example a PDF) is just downloaded.
+Each site is checked again at most once a week, and its copy is replaced
+only when the text changed and the site loaded fine, so a site that has gone
+offline never overwrites your copy. Meeting links (Zoom, Teams), forms and
+mail links are skipped. Untick **Save a copy of linked websites** in the
+picker to turn this off.
+
 ---
 
 ## Where things are saved
@@ -143,7 +206,7 @@ download folder links all courses.
 | What | Where |
 |---|---|
 | Your courses | The download folder you chose |
-| Password, edu-ID password and login token | Windows Credential Manager (encrypted by Windows) |
+| Password, edu-ID password and login tokens (EPFL and UNIL) | Windows Credential Manager (encrypted by Windows) |
 | Course choice | `%APPDATA%\EPFLMoodleDownloader\config.json` |
 | Video-site logins (browser profile) | `%APPDATA%\EPFLMoodleDownloader\browser-profile\` |
 | Username and folder choice | `%APPDATA%\EPFLMoodleDownloader\config.json` |
@@ -245,6 +308,9 @@ folder:
 | `EPFL-Moodle-Downloader.exe` | Choose courses, then download new files |
 | `EPFL-Moodle-Downloader.exe --no-gui` | Download without the course picker (uses the saved choice) |
 | `EPFL-Moodle-Downloader.exe --eduid` | Save or change your Switch edu-ID email and password |
+| `EPFL-Moodle-Downloader.exe --unil` / `--no-unil` | Also download UNIL Moodle courses, or stop |
+| `EPFL-Moodle-Downloader.exe --no-texts` | Don't save the text of the course pages this time |
+| `EPFL-Moodle-Downloader.exe --no-websites` | Don't save copies of linked websites this time |
 | `EPFL-Moodle-Downloader.exe --setup` | Change username, password, folder or video choice |
 | `EPFL-Moodle-Downloader.exe --schedule FRI --at 18:30` | Run weekly on another day or time (MON … SUN) |
 | `EPFL-Moodle-Downloader.exe --unschedule` | Stop the weekly run |
@@ -300,7 +366,10 @@ after `pip install -r requirements.txt`.
 moodle_downloader/
   app.py         first-run setup, options, weekly task
   auth.py        EPFL sign-in (gets a Moodle app token through Edge)
-  browser_video.py  videos behind Switch edu-ID / SAML login (Edge + yt-dlp)
+  browser_video.py  videos behind Switch edu-ID / SAML login (Edge + yt-dlp),
+                 UNIL Moodle sign-in through Switch edu-ID
+  texts.py       text of the course page (Course page.html / .md)
+  archive.py     saved copies of linked websites (.mhtml + text)
   gui.py         course picker window (courses, options, weekly task)
   organize.py    type folders (Slides, Exercises...) and index.html pages
   api.py         Moodle web-service client
@@ -319,6 +388,10 @@ mobile app does: it opens Moodle's app-login page in a hidden Edge window,
 fills in your saved credentials, and receives a Moodle access token. That
 token is stored in Windows Credential Manager and reused until it expires.
 All downloads then go through Moodle's official web-service API.
+
+UNIL Moodle works the same way: the program opens moodle.unil.ch's
+app-login page, clicks **AAI | SWITCH edu-ID**, signs in with your saved
+edu-ID, and keeps the UNIL token separately.
 
 ---
 

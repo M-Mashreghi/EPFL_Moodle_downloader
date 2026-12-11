@@ -15,9 +15,11 @@ from urllib.parse import quote, urlparse, unquote
 import requests
 
 from .api import MoodleClient, MoodleError
+from .archive import Archiver, is_archivable, MAX_FILE_MB
 from .browser_video import BROWSER_UA, needs_login
-from .config import SITE
+from .config import is_moodle_url, site_label
 from .organize import classify, write_course_index, write_root_index
+from .texts import CoursePage, has_text, text_hash
 from .tools import ffmpeg_path, js_runtimes
 
 INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -26,8 +28,8 @@ RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"
 YOUTUBE_RE = re.compile(
     r"(?:https?:)?//(?:www\.|m\.)?(?:youtube\.com/(?:watch\?(?:[^\"'<>\s]*&)?v=|embed/|shorts/|live/)"
     r"|youtube-nocookie\.com/embed/|youtu\.be/)([A-Za-z0-9_-]{11})")
-PLUGINFILE_RE = re.compile(re.escape(SITE) + r"/(?:webservice/)?pluginfile\.php/[^\s\"'<>]+")
 LINK_RE = re.compile(r"""(?:href|src|data-src)\s*=\s*["'](https?://[^"'<>\s]+)["']""", re.I)
+A_TAG_RE = re.compile(r"""<a\b[^>]*?href\s*=\s*["'](https?://[^"'<>\s]+)["'][^>]*>(.*?)</a>""", re.I | re.S)
 IFRAME_RE = re.compile(r"""<iframe[^>]+?src\s*=\s*["'](https?://[^"'<>\s]+)["']""", re.I)
 MEDIA_EXT = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".wmv", ".flv", ".ogv",
              ".mpg", ".mpeg", ".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac"}
@@ -138,8 +140,11 @@ class State:
 
 class Downloader:
     def __init__(self, client: MoodleClient, dest: Path, log=print, videos: bool = True, browser=None,
-                 by_type: bool = True, forums: bool = True):
+                 by_type: bool = True, forums: bool = True, texts: bool = True, websites: bool = True):
         self.client = client
+        self.texts = texts  # save the text of each course page (labels, descriptions, pages)
+        self.course_page = None  # CoursePage being filled, when texts is on
+        self.archiver = None  # Archiver for linked websites, when websites is on
         self.by_type = by_type  # Slides / Exercises / Solutions / ... folders inside each week
         self.forums = forums  # announcements and forum discussions as HTML
         self.section_dirs = set()
@@ -154,6 +159,10 @@ class Downloader:
         self.where = ("", "", "")  # current (course, section, item), for the failure report
         self.failures = {}  # url -> (course, section, name, reason)
         self.tried = set()  # video keys attempted in this run
+        self.pages = {}  # cmid -> Page content, for the current course
+        if websites:
+            self.archiver = Archiver(self.state, browser, log=log, download=self.download_external,
+                                     safe_name=safe_name)
 
     def fail(self, url: str, name: str, reason: str) -> None:
         url = strip_token(url)
@@ -291,6 +300,98 @@ class Downloader:
         self.stats["videos"] += 1
         self.log(f"    + {target.relative_to(self.dest)}")
 
+    def download_external(self, url: str, folder: Path, filename: str, key: str):
+        """A document on another website (PDF, slides...). Downloaded once.
+        Returns the saved path, or None."""
+        if self.state.done(key, 1):
+            return self.state.path_for(key)
+        if key in self.failures:
+            return None
+        folder.mkdir(parents=True, exist_ok=True)
+        target = self._unique_path(folder / safe_name(filename, 120), key)
+        part = target.with_name(target.name + ".part")
+        try:
+            with requests.get(url, stream=True, timeout=120, headers={"User-Agent": BROWSER_UA}) as r:
+                r.raise_for_status()
+                size = 0
+                with open(part, "wb") as f:
+                    for chunk in r.iter_content(1 << 16):
+                        size += len(chunk)
+                        if size > MAX_FILE_MB << 20:
+                            raise RuntimeError(f"larger than {MAX_FILE_MB} MB, skipped")
+                        f.write(chunk)
+            part.replace(target)
+        except Exception as e:
+            part.unlink(missing_ok=True)
+            self.log(f"    ! could not download {url}: {short_error(e)}")
+            self.state.mark(key, 0, None)  # tried; retried on a later run
+            return None
+        self.state.mark(key, 1, target)
+        self.stats["new"] += 1
+        self.log(f"    + {target.relative_to(self.dest)}")
+        return target
+
+    def archive_site(self, url: str, folder: Path, name: str = None):
+        """Keep a copy of a linked website (see archive.py). Returns the path."""
+        if self.archiver is None or not is_archivable(url) or is_moodle_url(url):
+            return None
+        web = self.typed(folder, kind="Websites")
+        if web == folder:
+            web = folder / "Websites"
+        try:
+            return self.archiver.save(url, web, name, doc_folder=self.typed(folder, name or "", url))
+        except Exception as e:
+            self.log(f"    ! could not save website {url}: {short_error(e)}")
+            return None
+
+    # ---- course page text ---------------------------------------------
+    def localize(self, text: str, base: Path) -> str:
+        """Point Moodle file links in a text to the downloaded copies (or to
+        Moodle without the private token when there is no copy)."""
+        def fix(m):
+            raw = m.group(0)
+            url = html.unescape(raw).split("#")[0]
+            clean = strip_token(url)
+            variants = {clean, clean.replace("/webservice/pluginfile.php", "/pluginfile.php", 1),
+                        clean.replace("/pluginfile.php", "/webservice/pluginfile.php", 1).replace(
+                            "/webservice/webservice/", "/webservice/")}
+            for v in variants:
+                p = self.state.path_for(v)
+                if p and p.exists():
+                    try:
+                        return "/".join(quote(x) for x in p.relative_to(base).parts)
+                    except ValueError:
+                        return p.as_uri()
+            return html.escape(self.client.web_url(url))
+        text = self.client.pluginfile_re.sub(fix, text or "")
+        # Never write a private Moodle token into a saved page.
+        return re.sub(r"(?:\?|&amp;|&)token=[A-Za-z0-9]{6,}", "", text)
+
+    def note(self, mod: dict, body: str = "", link: str = "", local=None, archived=None) -> None:
+        if self.course_page is None:
+            return
+        self.course_page.item(mod.get("modname") or "", mod.get("name") or "", mod.get("url") or "",
+                              body, link, local, archived)
+
+    def save_course_page(self, course: dict, course_dir: Path) -> None:
+        cp, self.course_page = self.course_page, None
+        if cp is None or cp.empty():
+            return
+        doc, md = cp.write(course_dir, self.localize)
+        key = f"text:{self.client.key}:{course['id']}"
+        version = text_hash(md, *(str(i.get("local") or "") + str(i.get("archived") or "")
+                                  for s in cp.sections for i in s[2]))
+        target = course_dir / "Course page.html"
+        if self.state.done(key, version) and target.exists():
+            return
+        course_dir.mkdir(parents=True, exist_ok=True)
+        target.write_text(doc, encoding="utf-8")
+        (course_dir / "Course page.md").write_text(md, encoding="utf-8")
+        existed = key in self.state.items
+        self.state.mark(key, version, target)
+        self.stats["updated" if existed else "new"] += 1
+        self.log(f"    {'~' if existed else '+'} {target.relative_to(self.dest)} (text of the course page)")
+
     def _ytdlp(self, url: str, folder: Path, outname: str, extra: dict = None) -> str:
         """Run yt-dlp on one URL. Returns the saved file path, or raises."""
         from yt_dlp import YoutubeDL
@@ -425,7 +526,7 @@ class Downloader:
             if m.group(1) not in done:
                 done.add(m.group(1))
                 self.download_video(m.group(0), folder)
-        for m in PLUGINFILE_RE.finditer(text):
+        for m in self.client.pluginfile_re.finditer(text):
             url = m.group(0).split("#")[0]
             if url not in done:
                 done.add(url)
@@ -434,7 +535,7 @@ class Downloader:
         iframes = {u for u in IFRAME_RE.findall(text)}
         for url in LINK_RE.findall(text):
             url = url.split("#")[0]
-            if url in done or url.startswith(SITE) or YOUTUBE_RE.search(url):
+            if url in done or is_moodle_url(url) or YOUTUBE_RE.search(url):
                 continue
             done.add(url)
             if is_media_file(url):
@@ -444,6 +545,18 @@ class Downloader:
             elif url in iframes:
                 # An embedded player we don't know: try it, quietly.
                 self.download_video(url, folder, probe=True)
+        # Ordinary links to other websites: keep a copy of the page.
+        if self.archiver is not None:
+            for url, label in A_TAG_RE.findall(text):
+                url = url.split("#")[0]
+                if is_moodle_url(url) or YOUTUBE_RE.search(url) or is_media_file(url) or url in iframes:
+                    continue
+                if is_video_site(url):
+                    continue
+                label = re.sub(r"<[^>]+>|\s+", " ", label).strip()
+                if len(label) < 3 or label.startswith("http"):
+                    label = urlparse(url).netloc + urlparse(url).path.rstrip("/")
+                self.archive_site(url, folder, label)
 
     # ---- modules -------------------------------------------------------
     def handle_files(self, contents, folder: Path, sort_names=None) -> None:
@@ -463,22 +576,32 @@ class Downloader:
     def handle_module(self, mod: dict, section_dir: Path, assignments: dict) -> None:
         kind = mod.get("modname")
         name = mod.get("name") or kind
-        if mod.get("uservisible") is False or kind in SKIP_MODULES:
+        if mod.get("uservisible") is False:
             return
         contents = mod.get("contents") or []
         description = mod.get("description") or ""
+        if kind in SKIP_MODULES:
+            self.note(mod, description)
+            if kind in ("forum", "quiz", "lti", "feedback", "choice", "workshop", "glossary", "wiki"):
+                self.from_html(description, section_dir)  # files and links in the intro
+            return
 
         if kind == "resource":
             self.handle_files(contents, section_dir, sort_names=(name,))
             self.from_html(description, section_dir)
+            first = next((c for c in contents if c.get("fileurl")), None)
+            self.note(mod, description, local=first and self.state.path_for(strip_token(first["fileurl"])))
         elif kind == "folder":
-            self.handle_files(contents, self.typed(section_dir, name) / safe_name(name))
+            fdir = self.typed(section_dir, name) / safe_name(name)
+            self.handle_files(contents, fdir)
+            self.note(mod, description, local=fdir if fdir.exists() else None)
         elif kind == "url":
+            archived = None
             for c in contents:
                 link = c.get("fileurl")
                 if not link:
                     continue
-                if link.startswith(SITE):
+                if is_moodle_url(link):
                     if "pluginfile.php" in link:
                         self.from_html(link, section_dir)
                     else:
@@ -496,6 +619,10 @@ class Downloader:
                         result = self.download_video(link, section_dir, name=name, probe=not known)
                     if result != "ok":
                         self.save_link(link, section_dir, name)
+                        archived = self.archive_site(link, section_dir, name)
+            links = [c.get("fileurl") for c in contents if c.get("fileurl")]
+            self.note(mod, description, link=links[0] if links else "", archived=archived)
+            self.from_html(description, section_dir)
         elif kind == "page":
             page_dir = self.typed(section_dir, kind="Pages") / safe_name(name)
             for c in contents:
@@ -505,8 +632,15 @@ class Downloader:
                     self.page_videos(c["fileurl"], page_dir, c.get("timemodified"))
             self.handle_files([c for c in contents if c.get("filename") != "index.html"], page_dir)
             self.from_html(description, page_dir)
+            content = (self.pages.get(mod.get("id")) or {}).get("content") or ""
+            if content:
+                self.from_html(content, page_dir)
+            html_file = page_dir / (safe_name(name) + ".html")
+            self.note(mod, (description if has_text(description) else "") + content,
+                      local=html_file if html_file.exists() else None)
         elif kind == "label":
             self.from_html(description, section_dir)
+            self.note(mod, description)
         elif kind == "assign":
             a = assignments.get(mod.get("id"), {})
             adir = self.typed(section_dir, kind="Assignments") / safe_name(name)
@@ -515,11 +649,13 @@ class Downloader:
             self.from_html(a.get("intro") or description, adir)
             if a.get("id"):
                 self.assignment_feedback(a, adir)
+            self.note(mod, a.get("intro") or description, local=adir if adir.exists() else None)
         else:
             # Anything else that exposes files (e.g. video plugins, books).
             if any(c.get("type") == "file" for c in contents):
                 self.handle_files(contents, self.typed(section_dir, name) / safe_name(name))
             self.from_html(description, section_dir)
+            self.note(mod, description)
 
     # ---- assignments: own submission and teacher feedback --------------
     def assignment_feedback(self, assignment: dict, adir: Path) -> None:
@@ -636,17 +772,25 @@ class Downloader:
             self.log(f"    ! could not read page {url}: {e}")
 
     # ---- top level -----------------------------------------------------
-    def run(self, only=None, courses=None) -> dict:
+    def run(self, only=None, courses=None, groups=None) -> dict:
         """only: name filters (--course). courses: the course list to walk
-        (already filtered by the course picker); default is all courses."""
-        if courses is None:
-            info = self.client.site_info()
-            self.log(f"Signed in as {info.get('fullname')}.")
-            courses = self.client.courses(info["userid"])
-            self.log(f"Found {len(courses)} courses.\n")
-        courses = sorted(courses, key=lambda c: c.get("fullname", ""))
+        (already filtered by the course picker); default is all courses.
+        groups: [(client, courses, subfolder)] to walk several Moodle sites
+        (EPFL in the main folder, UNIL in "UNIL")."""
+        if groups is None:
+            if courses is None:
+                info = self.client.site_info()
+                self.log(f"Signed in as {info.get('fullname')}.")
+                courses = self.client.courses(info["userid"])
+                self.log(f"Found {len(courses)} courses.\n")
+            groups = [(self.client, courses, "")]
         try:
-            self._walk(courses, only)
+            for client, group_courses, sub in groups:
+                self.client = client
+                if sub and group_courses:
+                    self.log(f"\n===== {site_label(client.key)} Moodle ({client.site}) =====")
+                self._walk(sorted(group_courses, key=lambda c: c.get("fullname", "")), only,
+                           self.dest / sub if sub else self.dest)
         finally:
             if self.browser is not None:
                 self.browser.close()
@@ -656,36 +800,45 @@ class Downloader:
             write_root_index(self.dest, self.course_dirs)
         except OSError:
             pass
+        if self.archiver is not None and (self.archiver.saved or self.archiver.problems):
+            self.log(f"Websites: {self.archiver.saved} saved or updated, "
+                     f"{self.archiver.problems} could not be saved.")
         return self.stats
 
-    def _walk(self, courses, only) -> None:
+    def _walk(self, courses, only, base: Path = None) -> None:
+        base = base or self.dest
+        site = self.client.site
         for course in courses:
             title = course.get("fullname") or course.get("shortname") or str(course["id"])
             if only and not any(o.lower() in title.lower() for o in only):
                 continue
             self.log(f"[{title}]")
             self.where = (title, "", "")
-            course_dir = self.dest / safe_name(title, 70)
+            course_dir = base / safe_name(title, 70)
+            course_url = f"{site}/course/view.php?id={course['id']}"
             try:
                 sections = self.client.course_contents(course["id"])
                 assignments = self.client.assignments(course["id"])
             except MoodleError as e:
-                self.fail(f"{SITE}/course/view.php?id={course['id']}", title, f"could not read course: {e}")
+                self.fail(course_url, title, f"could not read course: {e}")
                 continue
+            self.pages = self.client.pages(course["id"]) if self.texts else {}
+            self.course_page = CoursePage(title, course_url) if self.texts else None
             for i, section in enumerate(sections):
                 number = section.get("section", i)
                 sname = section.get("name") or ("General" if number == 0 else f"Week {number}")
                 section_dir = course_dir / safe_name(f"{number:02d} - {sname}", 70)
                 self.section_dirs.add(section_dir)
                 self.where = (title, sname, "Section description")
+                if self.course_page is not None:
+                    self.course_page.section(sname, section.get("summary"))
                 self.from_html(section.get("summary"), section_dir)
                 for mod in section.get("modules", []):
                     self.where = (title, sname, mod.get("name") or "")
                     try:
                         self.handle_module(mod, section_dir, assignments)
                     except Exception as e:
-                        self.fail(mod.get("url") or f"{SITE}/course/view.php?id={course['id']}",
-                                  mod.get("name") or "item", short_error(e))
+                        self.fail(mod.get("url") or course_url, mod.get("name") or "item", short_error(e))
                 self.state.save()
             if self.forums:
                 self.where = (title, "Forums", "")
@@ -695,7 +848,14 @@ class Downloader:
                     self.log(f"    ! could not read forums: {short_error(e)}")
                 self.state.save()
             try:
-                write_course_index(course_dir, title, f"{SITE}/course/view.php?id={course['id']}")
+                self.save_course_page(course, course_dir)
+            except Exception as e:
+                self.log(f"    ! could not save the course page text: {short_error(e)}")
+            self.course_page = None
+            self.state.save()
+            try:
+                write_course_index(course_dir, title, course_url,
+                                   root="../" * len(course_dir.relative_to(self.dest).parts) + "index.html")
                 self.course_dirs.append((title, course_dir))
             except OSError as e:
                 self.log(f"    ! could not write index.html: {e}")

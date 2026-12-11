@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 import requests
 
 from .auth import LoginError, _click_first, _fill_if_empty, _visible
-from .config import SITE, browser_profile_dir
+from .config import browser_profile_dir, is_moodle_url
 
 # Pages that are a login step, not the video itself.
 LOGIN_URL_RE = re.compile(
@@ -30,6 +30,10 @@ LOGIN_URL_RE = re.compile(
     r"|/Shibboleth\.sso/|/SWITCHaai/WAYF|/WAYF\?|/idp/profile/|/SAML2?/|SAMLRequest=|/saml/login|/simplesaml/", re.I)
 EDUID_RE = re.compile(r"https?://(?:[\w.-]+\.)?(?:eduid\.ch|wayf\.switch\.ch)(?:[/:?#]|$)", re.I)
 WAYF_RE = re.compile(r"https?://(?:wayf\.switch\.ch|[\w.-]*discovery[\w.-]*)/|/WAYF\b|/DS\b|/discovery", re.I)
+# Sign-in pages we are willing to type the saved passwords into when archiving
+# ordinary web pages (never a random site's own login form).
+TRUSTED_LOGIN_RE = re.compile(r"https?://(?:[\w.-]+\.)?(?:eduid\.ch|wayf\.switch\.ch|tequila\.epfl\.ch|"
+                              r"login\.microsoftonline\.com)(?:[/:?#]|$)", re.I)
 MS_RE = re.compile(r"https?://(?:login\.microsoftonline\.com|tequila\.epfl\.ch|login\.live\.com)", re.I)
 
 MANIFEST_RE = re.compile(r"\.(m3u8|mpd)(?:$|[?#])|/playManifest/(?!.*\.mp4)|/manifest(?:\.|/|$)|format=(?:m3u8|mpd)", re.I)
@@ -51,7 +55,7 @@ SUBMIT = ["#idSIButton9", "button[name='_eventId_proceed']", "input[name='_event
 
 
 def is_login_url(url: str) -> bool:
-    return bool(url) and bool(LOGIN_URL_RE.search(url)) and not url.startswith(SITE)
+    return bool(url) and bool(LOGIN_URL_RE.search(url)) and not is_moodle_url(url)
 
 
 def needs_login(url: str) -> bool:
@@ -125,6 +129,8 @@ class VideoBrowser:
         self._ctx = None
         self._headless = None
         self.gave_up = False  # login failed even in a visible window: stop trying this run
+        self.prefer_eduid = False  # on "choose your organisation" pages, pick edu-ID before EPFL
+        self.last_status = 0  # HTTP status of the last open_page()
         self.tmp = Path(tempfile.mkdtemp(prefix="moodle-dl-"))
 
     # ---- browser lifecycle -------------------------------------------
@@ -177,7 +183,7 @@ class VideoBrowser:
             return True
         state[key] = state.get(key, 0) + 1
         js = r"""() => {
-            const prefer = [/epfl|lausanne|polytechnique f.d.rale de lausanne/i, /edu-?id/i];
+            const prefer = PREFER;
             for (const sel of document.querySelectorAll('select')) {
                 const opts = Array.from(sel.options).filter(o => o.value && !/^-/.test(o.value));
                 for (const re of prefer) {
@@ -197,13 +203,17 @@ class VideoBrowser:
                 }
             }
             // Newer discovery pages: a list of clickable organisations.
-            for (const re of [/epfl|lausanne/i, /edu-?id/i]) {
+            for (const re of PREFER) {
                 const el = Array.from(document.querySelectorAll('a, button, li, [role=option]'))
                                 .find(e => re.test(e.textContent || '') && (e.textContent || '').length < 120);
                 if (el) { el.click(); return el.textContent.trim(); }
             }
             return null;
         }"""
+        order = [r"/edu-?id/i", r"/epfl|polytechnique f.d.rale de lausanne/i"]
+        if not self.prefer_eduid:
+            order.reverse()
+        js = js.replace("PREFER", "[" + ", ".join(order) + "]")
         try:
             picked = page.evaluate(js)
         except Exception:
@@ -406,3 +416,107 @@ class VideoBrowser:
             else:
                 self.close()  # back to a hidden window for the next videos
         return cap
+
+    # ---- plain pages (website archive) -----------------------------------
+    def open_page(self, url: str, timeout: int = 45):
+        """Open a web page in the hidden browser, signing in when it lands on
+        a Switch edu-ID / EPFL login page. Returns the page (close it after),
+        or None when the login did not finish."""
+        ctx = self._open(not self.show if self._headless is None else self._headless)
+        page = ctx.new_page()
+        self.last_status = 0
+        try:
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            self.last_status = resp.status if resp is not None else 0
+        except Exception as e:
+            if "ERR_ABORTED" not in str(e) and page.url in ("about:blank", ""):
+                page.close()
+                raise
+        state = {}
+        deadline = time.time() + timeout
+        while not page.is_closed() and TRUSTED_LOGIN_RE.search(page.url) and time.time() < deadline:
+            try:
+                self._login_step(page, state)
+            except Exception:
+                pass
+            page.wait_for_timeout(800)
+        if page.is_closed():
+            return None
+        if is_login_url(page.url):
+            page.close()
+            return None
+        try:
+            page.wait_for_load_state("load", timeout=20000)
+        except Exception:
+            pass
+        try:
+            page.wait_for_load_state("networkidle", timeout=8000)
+        except Exception:
+            pass
+        return page
+
+    # ---- Moodle sign-in through Switch edu-ID (UNIL) ----------------------
+    def moodle_token(self, site: str, timeout: int = 120, headless: bool = None) -> str:
+        """Moodle mobile-app token for a site whose login goes through
+        Shibboleth / Switch edu-ID (moodle.unil.ch). Uses the kept browser
+        profile, so the edu-ID login is remembered between runs."""
+        import random
+        from .auth import SCHEME, TOKEN_RE, decode_launch_token
+
+        if headless is None:
+            headless = not self.show
+        passport = str(random.randint(10**8, 10**9))
+        launch = (f"{site}/admin/tool/mobile/launch.php?service=moodle_mobile_app"
+                  f"&passport={passport}&urlscheme={SCHEME}")
+        found = {}
+
+        def check(text):
+            if text and "raw" not in found:
+                m = TOKEN_RE.search(text)
+                if m:
+                    found["raw"] = m.group(1)
+
+        ctx = self._open(headless)
+        page = ctx.new_page()
+        page.on("request", lambda r: check(r.url))
+        page.on("response", lambda r: check(r.headers.get("location")))
+        page.on("framenavigated", lambda f: check(f.url))
+        self.prefer_eduid = True
+        try:
+            try:
+                page.goto(launch, timeout=60000)
+            except Exception:
+                pass  # the final redirect to our own scheme aborts the load
+            state = {}
+            deadline = time.time() + timeout
+            while "raw" not in found and time.time() < deadline and not page.is_closed():
+                try:
+                    url = page.url
+                    if url.startswith(site) and "/login/" in url:
+                        # Moodle's own login page: the "AAI | SWITCH edu-ID" button.
+                        key = ("moodle-login", url.split("?")[0])
+                        if state.get(key, 0) < 3:
+                            state[key] = state.get(key, 0) + 1
+                            _click_first(page, ["a[href*='auth/shibboleth']", "a[href*='Shibboleth.sso']",
+                                                "a[href*='auth/saml']", "a.login-identityprovider-btn",
+                                                "a:has(img[src*='switch' i])", "a:has-text('edu-ID')"])
+                    elif self._on_login_page(page):
+                        self._login_step(page, state)
+                    else:
+                        _click_first(page, [f"a[href^='{SCHEME}://']", "a[href*='launch.php'][href*='confirmed']"])
+                except Exception:
+                    pass
+                try:
+                    page.wait_for_timeout(700)
+                    check(page.content())
+                except Exception:
+                    time.sleep(0.7)
+        finally:
+            self.prefer_eduid = False
+            try:
+                page.close()
+            except Exception:
+                pass
+        if "raw" not in found:
+            raise LoginError("UNIL Moodle sign-in did not finish.")
+        return decode_launch_token(found["raw"], passport, site)
