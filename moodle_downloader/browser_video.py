@@ -488,19 +488,31 @@ class VideoBrowser:
         ctx = self._open(headless)
         page = ctx.new_page()
         page.on("request", lambda r: check(r.url))
+        page.on("requestfailed", lambda r: check(r.url))
         page.on("response", lambda r: check(r.headers.get("location")))
         page.on("framenavigated", lambda f: check(f.url))
         self.prefer_eduid = False  # pick EPFL, not Switch edu-ID
-        try:
+        debug = getattr(self.log, "debug", None) or (lambda m: None)
+
+        def reopen(why):
+            debug(f"    [unil] {why}: opening the Moodle app link again")
             try:
                 page.goto(launch, timeout=60000)
             except Exception:
                 pass  # the final redirect to our own scheme aborts the load
+
+        try:
+            reopen("start")
             state = {}
             deadline = time.time() + timeout
+            last_url, since, reopened = None, time.time(), 0
             while "raw" not in found and time.time() < deadline and not page.is_closed():
                 try:
                     url = page.url
+                    if url != last_url:
+                        debug("    [unil] page: " + re.sub(r"[?#].*", "", url))
+                        last_url, since = url, time.time()
+                    stuck = time.time() - since
                     if url.startswith(site) and "/login/" in url:
                         # Moodle's own login page: the "AAI | SWITCH edu-ID" button.
                         key = ("moodle-login", url.split("?")[0])
@@ -510,7 +522,31 @@ class VideoBrowser:
                                                 "a[href*='auth/saml']", "a.login-identityprovider-btn",
                                                 "a:has(img[src*='switch' i])", "a:has-text('edu-ID')"])
                     elif self._on_login_page(page) or WAYF_RE.search(url):
-                        self._login_step(page, state)
+                        typing = _visible(page, "input[type=password]") or _visible(page, "input[type=email]") \
+                            or _visible(page, "input[type=text]") or _visible(page, "input[inputmode=numeric]")
+                        if not typing and stuck > 8:
+                            # A blank page that should send us back to Moodle
+                            # (the SAML "post" page): submit its form ourselves.
+                            page.evaluate("""() => { const i = document.querySelector(
+                                'form input[name=SAMLResponse], form input[name=RelayState]');
+                                if (i && i.form) i.form.submit(); }""")
+                        if not typing and stuck > 20 and reopened < 3:
+                            # Still stuck after the password: the sign-in itself is
+                            # done (the Switch session exists), so start over from
+                            # the app link; it now goes straight through.
+                            reopened += 1
+                            reopen(f"stuck {int(stuck)}s on {re.sub(r'[?#].*', '', url)}")
+                            last_url = None
+                        else:
+                            self._login_step(page, state)
+                    elif url.startswith(site) and "launch.php" not in url and stuck > 6 and reopened < 3:
+                        # Signed in, but Moodle sent us to its home page instead of
+                        # the app link (it forgot where we were going).
+                        if not _click_first(page, [f"a[href^='{SCHEME}://']",
+                                                   "a[href*='launch.php'][href*='confirmed']"]):
+                            reopened += 1
+                            reopen("landed on Moodle")
+                            last_url = None
                     else:
                         _click_first(page, [f"a[href^='{SCHEME}://']", "a[href*='launch.php'][href*='confirmed']"])
                 except Exception:

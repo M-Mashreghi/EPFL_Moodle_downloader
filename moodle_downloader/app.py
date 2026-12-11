@@ -36,6 +36,12 @@ class Logger:
             self.file.write(msg + "\n")
             self.file.flush()
 
+    def debug(self, msg=""):
+        """Only in the log file (details for finding sign-in problems)."""
+        if self.file:
+            self.file.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+            self.file.flush()
+
 
 log = Logger()
 
