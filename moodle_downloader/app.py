@@ -83,14 +83,15 @@ def setup(cfg: dict) -> dict:
 
 
 def ask_unil(cfg: dict) -> None:
-    """UNIL Moodle (moodle.unil.ch), signed in through Switch edu-ID."""
+    """UNIL Moodle (moodle.unil.ch). Its "AAI | SWITCH edu-ID" button leads to
+    the Switch organisation list, where we pick EPFL and sign in with the
+    saved EPFL username and password."""
     print("\nDo you also have courses on UNIL Moodle (moodle.unil.ch)?")
     ans = input("Download UNIL courses too? [y/N]: ").strip().lower()
     cfg["unil_asked"] = True
     cfg["unil"] = ans in ("y", "yes", "o", "oui", "j", "ja")
-    if cfg["unil"] and not config.get_eduid(cfg)[1]:
-        print("UNIL Moodle signs you in with Switch edu-ID (the \"AAI | SWITCH edu-ID\" button).")
-        ask_eduid(cfg)
+    if cfg["unil"]:
+        print("UNIL Moodle will sign you in with your EPFL account (EPFL is chosen on the Switch page).")
 
 
 def get_unil_client(cfg: dict, browser) -> MoodleClient:
@@ -105,7 +106,7 @@ def get_unil_client(cfg: dict, browser) -> MoodleClient:
         except InvalidToken:
             log("Saved UNIL login expired, signing in again...")
             config.clear_token("unil")
-    log("Signing in to UNIL Moodle with Switch edu-ID...")
+    log("Signing in to UNIL Moodle (Switch, organisation EPFL)...")
     try:
         token = browser.moodle_token(site, timeout=300 if browser.show else 120)
     except LoginError:
@@ -289,8 +290,6 @@ def main(argv=None) -> int:
             return 0
         if args.unil:
             cfg["unil"], cfg["unil_asked"] = True, True
-            if interactive and not config.get_eduid(cfg)[1]:
-                ask_eduid(cfg)
             config.save_config(cfg)
 
         first_run = not config.is_configured(cfg)
@@ -364,12 +363,9 @@ def main(argv=None) -> int:
                         break
                     # "Add UNIL courses" / "Sign in again" in the picker.
                     cfg["unil"], cfg["unil_asked"] = True, True
-                    if not config.get_eduid(cfg)[1]:
-                        print("\nUNIL Moodle signs you in with Switch edu-ID.")
-                        ask_eduid(cfg)
                     config.save_config(cfg)
                     config.clear_token("unil")
-                    log("Opening a browser window to sign in to UNIL Moodle (AAI | SWITCH edu-ID)...")
+                    log("Opening a browser window to sign in to UNIL Moodle (AAI | SWITCH edu-ID, then EPFL)...")
                     load_unil(visible=True)
                 gui_done = True
             except Exception as e:  # no display / Tk missing: fall back to the saved choice

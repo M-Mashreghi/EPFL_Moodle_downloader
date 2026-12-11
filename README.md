@@ -147,18 +147,20 @@ download folder links all courses.
 
 If you also follow courses at UNIL, the program downloads them from
 [moodle.unil.ch](https://moodle.unil.ch) too. UNIL Moodle signs you in with
-the **AAI | SWITCH edu-ID** button, so the program uses your saved
-**Switch edu-ID** email and password (the same edu-ID you use for EPFL).
+the **AAI | SWITCH edu-ID** button. On the Switch page that follows
+("You are signing in to the service Moodle UNIL") the program picks **EPFL**
+as your organisation and signs in with your saved EPFL username and password,
+so nothing extra needs to be saved.
 
 - Turn it on: click **Add UNIL courses** at the bottom of the course
   picker, answer `y` to "Download UNIL courses too?" (asked once), or run
   `EPFL-Moodle-Downloader.exe --unil`. Turn it off with `--no-unil`.
 - If UNIL sign-in failed, the picker says why and shows **Sign in to UNIL
-  again**, which opens a browser window where you can finish the edu-ID login.
+  again**, which opens a browser window where you can finish the login.
 - UNIL courses appear in the course picker under their own **UNIL Moodle**
   heading, below the EPFL ones, and are saved in a `UNIL` folder inside your
   download folder, with the same week and type folders as EPFL courses.
-- The first sign-in runs in a hidden window. If edu-ID asks for something
+- The first sign-in runs in a hidden window. If EPFL asks for something
   the program can't answer (for example a two-step code), a browser window
   opens after about two minutes: finish signing in there. The login is then
   remembered for the weekly runs.
@@ -370,7 +372,7 @@ moodle_downloader/
   app.py         first-run setup, options, weekly task
   auth.py        EPFL sign-in (gets a Moodle app token through Edge)
   browser_video.py  videos behind Switch edu-ID / SAML login (Edge + yt-dlp),
-                 UNIL Moodle sign-in through Switch edu-ID
+                 UNIL Moodle sign-in (Switch page, organisation EPFL)
   texts.py       text of the course page (Course page.html / .md)
   archive.py     saved copies of linked websites (.mhtml + text)
   gui.py         course picker window (courses, options, weekly task)
@@ -393,8 +395,9 @@ token is stored in Windows Credential Manager and reused until it expires.
 All downloads then go through Moodle's official web-service API.
 
 UNIL Moodle works the same way: the program opens moodle.unil.ch's
-app-login page, clicks **AAI | SWITCH edu-ID**, signs in with your saved
-edu-ID, and keeps the UNIL token separately.
+app-login page, clicks **AAI | SWITCH edu-ID**, picks EPFL on the Switch
+organisation page, signs in with your saved EPFL login, and keeps the UNIL
+token separately.
 
 ---
 
