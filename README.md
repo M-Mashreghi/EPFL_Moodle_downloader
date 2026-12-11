@@ -150,8 +150,11 @@ If you also follow courses at UNIL, the program downloads them from
 the **AAI | SWITCH edu-ID** button, so the program uses your saved
 **Switch edu-ID** email and password (the same edu-ID you use for EPFL).
 
-- Turn it on: answer `y` to "Download UNIL courses too?" (asked once), or
-  run `EPFL-Moodle-Downloader.exe --unil`. Turn it off with `--no-unil`.
+- Turn it on: click **Add UNIL courses** at the bottom of the course
+  picker, answer `y` to "Download UNIL courses too?" (asked once), or run
+  `EPFL-Moodle-Downloader.exe --unil`. Turn it off with `--no-unil`.
+- If UNIL sign-in failed, the picker says why and shows **Sign in to UNIL
+  again**, which opens a browser window where you can finish the edu-ID login.
 - UNIL courses appear in the course picker under their own **UNIL Moodle**
   heading, below the EPFL ones, and are saved in a `UNIL` folder inside your
   download folder, with the same week and type folders as EPFL courses.

@@ -107,7 +107,7 @@ def get_unil_client(cfg: dict, browser) -> MoodleClient:
             config.clear_token("unil")
     log("Signing in to UNIL Moodle with Switch edu-ID...")
     try:
-        token = browser.moodle_token(site)
+        token = browser.moodle_token(site, timeout=300 if browser.show else 120)
     except LoginError:
         if not browser.show:
             log("The hidden sign-in did not finish. Opening a browser window: finish signing in")
@@ -328,24 +328,49 @@ def main(argv=None) -> int:
 
         browser = VideoBrowser(credentials, log=log, show=args.show_browser)
         unil = None
-        if cfg.get("unil"):
+        unil_status = "off"  # shown in the course picker
+
+        def load_unil(visible=False):
+            nonlocal unil, courses, unil_status
             try:
+                if visible:
+                    browser.show = True
                 unil = get_unil_client(cfg, browser)
                 uinfo = unil.site_info()
                 ucourses = unil.courses(uinfo["userid"])
                 for c in ucourses:
                     c["_site"] = "unil"
                 log(f"UNIL Moodle: signed in as {uinfo.get('fullname')}, {len(ucourses)} courses.")
-                courses = courses + ucourses
+                courses = [c for c in courses if c.get("_site") != "unil"] + ucourses
+                unil_status = "ok" if ucourses else "UNIL Moodle shows no courses for this account."
             except Exception as e:
                 log(f"! Could not sign in to UNIL Moodle ({e}). EPFL courses are downloaded anyway;")
                 log("  UNIL is tried again on the next run (run with --show-browser to watch the sign-in).")
                 unil = None
+                unil_status = f"Sign-in failed: {e}"
+            finally:
+                browser.show = args.show_browser
+
+        if cfg.get("unil"):
+            load_unil()
         gui_done = False
         if interactive and not args.no_gui and not args.course:
             before = dict(cfg.get("schedule") or {})
             try:
-                chosen = pick_courses(courses, cfg, schedule_active=schedule_exists())
+                while True:
+                    chosen = pick_courses(courses, cfg, schedule_active=schedule_exists(),
+                                          unil_status=unil_status)
+                    if chosen != "unil":
+                        break
+                    # "Add UNIL courses" / "Sign in again" in the picker.
+                    cfg["unil"], cfg["unil_asked"] = True, True
+                    if not config.get_eduid(cfg)[1]:
+                        print("\nUNIL Moodle signs you in with Switch edu-ID.")
+                        ask_eduid(cfg)
+                    config.save_config(cfg)
+                    config.clear_token("unil")
+                    log("Opening a browser window to sign in to UNIL Moodle (AAI | SWITCH edu-ID)...")
+                    load_unil(visible=True)
                 gui_done = True
             except Exception as e:  # no display / Tk missing: fall back to the saved choice
                 log(f"(Course picker unavailable: {e}; using the saved choice.)")
