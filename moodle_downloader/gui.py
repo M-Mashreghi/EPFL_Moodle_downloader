@@ -4,8 +4,22 @@ The choice is saved in config.json and reused by the weekly run:
   selected_courses  ids of the ticked courses
   known_courses     ids of every course seen in the picker
   include_new       tick courses that appear later (new semester) by default
+EPFL courses are saved by their Moodle id, courses of other sites as
+"unil:<id>" (course["_site"] says which Moodle a course comes from).
 """
 import time
+
+SITE_ORDER = {"epfl": 0, "unil": 1}
+SITE_HEADINGS = {"epfl": "EPFL Moodle", "unil": "UNIL Moodle (moodle.unil.ch)"}
+
+
+def course_site(c: dict) -> str:
+    return c.get("_site") or "epfl"
+
+
+def course_key(c: dict):
+    site = course_site(c)
+    return c.get("id") if site == "epfl" else f"{site}:{c.get('id')}"
 
 
 def course_title(c: dict) -> str:
@@ -16,7 +30,7 @@ def is_selected(course: dict, cfg: dict) -> bool:
     """The saved choice for one course. With no saved choice, every course is in."""
     if "selected_courses" not in cfg:
         return True
-    cid = course.get("id")
+    cid = course_key(course)
     if cid in cfg.get("selected_courses", []):
         return True
     return cid not in cfg.get("known_courses", []) and cfg.get("include_new", True)
@@ -42,11 +56,16 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None):
     import tkinter as tk
     from tkinter import ttk
 
-    courses = sorted(courses, key=lambda c: (is_past(c), course_title(c).lower()))
+    courses = sorted(courses, key=lambda c: (SITE_ORDER.get(course_site(c), 9), is_past(c),
+                                             course_title(c).lower()))
+    sites = []
+    for c in courses:
+        if course_site(c) not in sites:
+            sites.append(course_site(c))
     result = {"ok": False}
 
     root = tk.Tk()
-    root.title("EPFL Moodle Downloader: choose courses")
+    root.title("Moodle Downloader: choose courses")
     root.geometry("660x720")
     root.minsize(480, 400)
     try:
@@ -92,6 +111,11 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None):
     canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
 
     rows = []  # (course, var, widget)
+    headers = {}
+    for site in sites:
+        headers[site] = tk.Label(inner, text=SITE_HEADINGS.get(site, site.upper()), anchor="w",
+                                 background="#eef3fb", foreground="#123", font=("Segoe UI", 10, "bold"),
+                                 padx=6, pady=3)
     for c in courses:
         var = tk.BooleanVar(value=is_selected(c, cfg))
         label = course_title(c)
@@ -110,8 +134,13 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None):
         q = query.get().strip().lower()
         for c, var, cb in rows:
             cb.pack_forget()
+        for h in headers.values():
+            h.pack_forget()
         for c, var, cb in rows:
             if not q or q in (course_title(c) + " " + (c.get("shortname") or "")).lower():
+                h = headers.get(course_site(c))
+                if len(sites) > 1 and h is not None and not h.winfo_manager():
+                    h.pack(fill="x", padx=2, pady=(8, 2))
                 cb.pack(fill="x", padx=6, pady=1)
         count.set(f"{sum(v.get() for _, v, _ in rows)} of {len(rows)} selected")
 
@@ -149,6 +178,12 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None):
                     variable=forums).pack(anchor="w")
     ttk.Checkbutton(opts, text="Sort files in each week by type (Slides, Exercises, Solutions, Videos...)",
                     variable=by_type).pack(anchor="w")
+    texts = tk.BooleanVar(value=cfg.get("texts", True))
+    websites = tk.BooleanVar(value=cfg.get("websites", True))
+    ttk.Checkbutton(opts, text="Save the text of each course page (labels, descriptions, pages)",
+                    variable=texts).pack(anchor="w")
+    ttk.Checkbutton(opts, text="Save a copy of linked websites (text and layout, in case they go offline)",
+                    variable=websites).pack(anchor="w")
 
     sched = dict(cfg.get("schedule") or {})
     if "enabled" not in sched:
@@ -186,12 +221,14 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None):
     if not result["ok"]:
         return None
     chosen = [c for c, var, _ in rows if var.get()]
-    cfg["selected_courses"] = [c.get("id") for c in chosen]
-    cfg["known_courses"] = sorted({*cfg.get("known_courses", []), *(c.get("id") for c in courses)})
+    cfg["selected_courses"] = [course_key(c) for c in chosen]
+    cfg["known_courses"] = sorted({*cfg.get("known_courses", []), *(course_key(c) for c in courses)}, key=str)
     cfg["include_new"] = include_new.get()
     cfg["videos"] = videos.get()
     cfg["by_type"] = by_type.get()
     cfg["forums"] = forums.get()
+    cfg["texts"] = texts.get()
+    cfg["websites"] = websites.get()
     t = at.get().strip()
     try:
         hh, mm = (int(x) for x in t.split(":"))

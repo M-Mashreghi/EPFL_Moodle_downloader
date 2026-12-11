@@ -1,7 +1,13 @@
 """Minimal Moodle web-service (REST) client."""
+import re
+
 import requests
 
 from .config import SITE
+
+
+def strip_token(url: str) -> str:
+    return re.sub(r"[?&]token=[^&]*", "", url)
 
 
 class MoodleError(Exception):
@@ -26,15 +32,18 @@ def _flatten(prefix, value, out):
 
 
 class MoodleClient:
-    def __init__(self, token: str):
+    def __init__(self, token: str, site: str = SITE, key: str = "epfl"):
         self.token = token
+        self.site = site.rstrip("/")
+        self.key = key  # "epfl" or "unil"
+        self.pluginfile_re = re.compile(re.escape(self.site) + r"/(?:webservice/)?pluginfile\.php/[^\s\"'<>]+")
         self.session = requests.Session()
         self.session.headers["User-Agent"] = "EPFL-Moodle-Downloader/1.0"
 
     def call(self, function: str, **params):
         data = {"wstoken": self.token, "wsfunction": function, "moodlewsrestformat": "json"}
         _flatten("", params, data)
-        r = self.session.post(f"{SITE}/webservice/rest/server.php", data=data, timeout=60)
+        r = self.session.post(f"{self.site}/webservice/rest/server.php", data=data, timeout=60)
         r.raise_for_status()
         result = r.json()
         if isinstance(result, dict) and result.get("exception"):
@@ -71,6 +80,18 @@ class MoodleClient:
         if "token=" not in url:
             url += ("&" if "?" in url else "?") + f"token={self.token}"
         return url
+
+    def web_url(self, url: str) -> str:
+        """A Moodle file link for the browser (no token, normal login)."""
+        return strip_token(url).replace("/webservice/pluginfile.php", "/pluginfile.php", 1)
+
+    def pages(self, courseid: int) -> dict:
+        """cmid -> page (with its HTML content) for every Page in a course."""
+        try:
+            data = self.call("mod_page_get_pages_by_courses", courseids=[courseid])
+        except MoodleError:
+            return {}
+        return {p.get("coursemodule"): p for p in data.get("pages", [])}
 
     def submission_status(self, assignid: int) -> dict:
         return self.call("mod_assign_get_submission_status", assignid=assignid)

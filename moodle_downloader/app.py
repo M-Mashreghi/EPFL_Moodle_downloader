@@ -75,10 +75,52 @@ def setup(cfg: dict) -> dict:
     cfg["destination"] = ask_folder(cfg.get("destination"))
     ans = input("\nDownload YouTube and other videos too? [Y/n]: ").strip().lower()
     cfg["videos"] = ans not in ("n", "no")
-    if cfg["videos"]:
+    ask_unil(cfg)
+    if cfg["videos"] and not cfg.get("eduid_asked"):
         ask_eduid(cfg)
     config.save_config(cfg)
     return cfg
+
+
+def ask_unil(cfg: dict) -> None:
+    """UNIL Moodle (moodle.unil.ch), signed in through Switch edu-ID."""
+    print("\nDo you also have courses on UNIL Moodle (moodle.unil.ch)?")
+    ans = input("Download UNIL courses too? [y/N]: ").strip().lower()
+    cfg["unil_asked"] = True
+    cfg["unil"] = ans in ("y", "yes", "o", "oui", "j", "ja")
+    if cfg["unil"] and not config.get_eduid(cfg)[1]:
+        print("UNIL Moodle signs you in with Switch edu-ID (the \"AAI | SWITCH edu-ID\" button).")
+        ask_eduid(cfg)
+
+
+def get_unil_client(cfg: dict, browser) -> MoodleClient:
+    """Sign in to UNIL Moodle through Switch edu-ID in the kept browser profile."""
+    site = config.site_url("unil")
+    token = config.get_token("unil")
+    if token:
+        client = MoodleClient(token, site, "unil")
+        try:
+            client.site_info()
+            return client
+        except InvalidToken:
+            log("Saved UNIL login expired, signing in again...")
+            config.clear_token("unil")
+    log("Signing in to UNIL Moodle with Switch edu-ID...")
+    try:
+        token = browser.moodle_token(site)
+    except LoginError:
+        if not browser.show:
+            log("The hidden sign-in did not finish. Opening a browser window: finish signing in")
+            log("there if it asks you anything (for example the edu-ID two-step code). Waiting up to 5 minutes.")
+            token = browser.moodle_token(site, timeout=300, headless=False)
+        else:
+            raise
+    finally:
+        browser.close()  # back to a hidden window afterwards
+    client = MoodleClient(token, site, "unil")
+    client.site_info()
+    config.set_token(token, "unil")
+    return client
 
 
 def ask_eduid(cfg: dict) -> None:
@@ -215,6 +257,10 @@ def main(argv=None) -> int:
     p.add_argument("--show-browser", action="store_true", help="show the login browser window")
     p.add_argument("--no-gui", action="store_true", help="don't show the course picker window")
     p.add_argument("--eduid", action="store_true", help="save or change your Switch edu-ID login")
+    p.add_argument("--unil", action="store_true", help="also download UNIL Moodle courses (moodle.unil.ch)")
+    p.add_argument("--no-unil", action="store_true", help="stop downloading UNIL Moodle courses")
+    p.add_argument("--no-texts", action="store_true", help="don't save the text of the course pages")
+    p.add_argument("--no-websites", action="store_true", help="don't save copies of linked websites")
     args = p.parse_args(argv)
 
     interactive = not args.auto
@@ -236,6 +282,16 @@ def main(argv=None) -> int:
             ask_eduid(cfg)
             config.save_config(cfg)
             return 0
+        if args.no_unil:
+            cfg["unil"], cfg["unil_asked"] = False, True
+            config.save_config(cfg)
+            print("UNIL Moodle courses will no longer be downloaded.")
+            return 0
+        if args.unil:
+            cfg["unil"], cfg["unil_asked"] = True, True
+            if interactive and not config.get_eduid(cfg)[1]:
+                ask_eduid(cfg)
+            config.save_config(cfg)
 
         first_run = not config.is_configured(cfg)
         if args.setup or first_run:
@@ -243,9 +299,13 @@ def main(argv=None) -> int:
                 print("Not set up yet. Run the program once by double-clicking it.")
                 return 2
             cfg = setup(cfg)
-        elif interactive and cfg.get("videos", True) and not cfg.get("eduid_asked"):
-            ask_eduid(cfg)  # once, for people who set up before edu-ID support
-            config.save_config(cfg)
+        else:
+            if interactive and not cfg.get("unil_asked"):
+                ask_unil(cfg)  # once, for people who set up before UNIL support
+                config.save_config(cfg)
+            if interactive and cfg.get("videos", True) and not cfg.get("eduid_asked"):
+                ask_eduid(cfg)  # once, for people who set up before edu-ID support
+                config.save_config(cfg)
 
         dest = Path(cfg["destination"])
         dest.mkdir(parents=True, exist_ok=True)
@@ -255,6 +315,32 @@ def main(argv=None) -> int:
         info = client.site_info()
         log(f"Signed in as {info.get('fullname')}.")
         courses = client.courses(info["userid"])
+        for c in courses:
+            c["_site"] = "epfl"
+
+        def credentials(kind):
+            if kind == "epfl":
+                return cfg["username"], config.get_password(cfg["username"])
+            user, pw = config.get_eduid(cfg)
+            if not user:  # no edu-ID saved: the person types it in the window
+                return None, None
+            return user, pw
+
+        browser = VideoBrowser(credentials, log=log, show=args.show_browser)
+        unil = None
+        if cfg.get("unil"):
+            try:
+                unil = get_unil_client(cfg, browser)
+                uinfo = unil.site_info()
+                ucourses = unil.courses(uinfo["userid"])
+                for c in ucourses:
+                    c["_site"] = "unil"
+                log(f"UNIL Moodle: signed in as {uinfo.get('fullname')}, {len(ucourses)} courses.")
+                courses = courses + ucourses
+            except Exception as e:
+                log(f"! Could not sign in to UNIL Moodle ({e}). EPFL courses are downloaded anyway;")
+                log("  UNIL is tried again on the next run (run with --show-browser to watch the sign-in).")
+                unil = None
         gui_done = False
         if interactive and not args.no_gui and not args.course:
             before = dict(cfg.get("schedule") or {})
@@ -281,16 +367,14 @@ def main(argv=None) -> int:
         log(f"Found {len(courses)} courses, downloading {len(chosen)}.\n")
 
         videos = cfg.get("videos", True) and not args.no_videos
-
-        def credentials(kind):
-            if kind == "epfl":
-                return cfg["username"], config.get_password(cfg["username"])
-            return config.get_eduid(cfg)
-
-        browser = VideoBrowser(credentials, log=log, show=args.show_browser) if videos else None
+        groups = [(client, [c for c in chosen if c.get("_site") != "unil"], "")]
+        if unil is not None:
+            groups.append((unil, [c for c in chosen if c.get("_site") == "unil"], "UNIL"))
         stats = Downloader(client, dest, log=log, videos=videos, browser=browser,
-                           by_type=cfg.get("by_type", True), forums=cfg.get("forums", True)).run(
-            only=args.course, courses=chosen)
+                           by_type=cfg.get("by_type", True), forums=cfg.get("forums", True),
+                           texts=cfg.get("texts", True) and not args.no_texts,
+                           websites=cfg.get("websites", True) and not args.no_websites).run(
+            only=args.course, groups=groups)
         log(f"\nDone: {stats['new']} new files, {stats['updated']} updated, "
             f"{stats['videos']} videos, {stats['links']} links, {stats['failed']} failed.")
         log(f"Saved in {dest}")

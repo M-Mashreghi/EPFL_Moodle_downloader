@@ -40,7 +40,7 @@ def token_via_password(username: str, password: str):
     return data.get("token")
 
 
-def decode_launch_token(raw: str, passport: str) -> str:
+def decode_launch_token(raw: str, passport: str, site: str = SITE) -> str:
     """The launch redirect carries base64("signature:::token[:::privatetoken]")."""
     raw = requests.utils.unquote(raw)
     raw += "=" * (-len(raw) % 4)
@@ -49,8 +49,8 @@ def decode_launch_token(raw: str, passport: str) -> str:
     if len(parts) < 2:
         raise LoginError("Moodle returned an unexpected token format.")
     signature, token = parts[0], parts[1]
-    expected = {hashlib.md5((SITE + passport).encode()).hexdigest(),
-                hashlib.md5((SITE + "/" + passport).encode()).hexdigest()}
+    expected = {hashlib.md5((site + passport).encode()).hexdigest(),
+                hashlib.md5((site + "/" + passport).encode()).hexdigest()}
     if signature not in expected:
         # Not fatal: some sites sign with a slightly different wwwroot. The
         # token is still checked against the API right after this.
