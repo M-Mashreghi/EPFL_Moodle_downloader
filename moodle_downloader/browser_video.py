@@ -179,9 +179,10 @@ class VideoBrowser:
         if not WAYF_RE.search(page.url):
             return False
         key = ("wayf", page.url.split("?")[0])
-        if state.get(key, 0) >= 3:
+        tries = state.get(key, 0)
+        if tries >= 5:
             return True
-        state[key] = state.get(key, 0) + 1
+        state[key] = tries + 1
         js = r"""() => {
             const prefer = PREFER;
             for (const sel of document.querySelectorAll('select')) {
@@ -203,10 +204,12 @@ class VideoBrowser:
                 }
             }
             // Newer discovery pages: a list of clickable organisations.
+            // Take the smallest matching element (one entry, not a whole group).
             for (const re of PREFER) {
-                const el = Array.from(document.querySelectorAll('a, button, li, [role=option]'))
-                                .find(e => re.test(e.textContent || '') && (e.textContent || '').length < 120);
-                if (el) { el.click(); return el.textContent.trim(); }
+                const els = Array.from(document.querySelectorAll('a, button, li, [role=option], .option, [data-value]'))
+                                 .filter(e => re.test((e.textContent || '').trim()) && (e.textContent || '').trim().length < 60)
+                                 .sort((a, b) => a.textContent.trim().length - b.textContent.trim().length);
+                if (els.length) { els[0].click(); return els[0].textContent.trim(); }
             }
             return null;
         }"""
@@ -214,18 +217,22 @@ class VideoBrowser:
         if not self.prefer_eduid:
             order.reverse()
         js = js.replace("PREFER", "[" + ", ".join(order) + "]")
-        try:
-            picked = page.evaluate(js)
-        except Exception:
-            picked = None
+        picked = None
+        if tries < 2:
+            try:
+                picked = page.evaluate(js)
+            except Exception:
+                picked = None
         if picked:
             self.log(f"    (organisation: {picked.strip()})")
         else:
-            # A search box: type EPFL and take the first suggestion.
-            for sel in ["input[type=search]", "input[type=text]"]:
+            # A search box: type the organisation and take the first suggestion.
+            org = "Switch edu-ID" if self.prefer_eduid else "EPFL"
+            for sel in ["input[role=combobox]", "input[type=search]", "input[type=text]"]:
                 if _visible(page, sel):
                     try:
-                        page.locator(sel).first.fill("EPFL")
+                        page.locator(sel).first.click()
+                        page.locator(sel).first.fill(org)
                         page.wait_for_timeout(800)
                         page.keyboard.press("ArrowDown")
                         page.keyboard.press("Enter")
@@ -458,8 +465,10 @@ class VideoBrowser:
     # ---- Moodle sign-in through Switch edu-ID (UNIL) ----------------------
     def moodle_token(self, site: str, timeout: int = 120, headless: bool = None) -> str:
         """Moodle mobile-app token for a site whose login goes through
-        Shibboleth / Switch edu-ID (moodle.unil.ch). Uses the kept browser
-        profile, so the edu-ID login is remembered between runs."""
+        Shibboleth / Switch (moodle.unil.ch). On the Switch "choose your
+        organisation" page EPFL is picked, then the EPFL (Microsoft) login is
+        filled in with the saved EPFL username and password. Uses the kept
+        browser profile, so the login is remembered between runs."""
         import random
         from .auth import SCHEME, TOKEN_RE, decode_launch_token
 
@@ -481,7 +490,7 @@ class VideoBrowser:
         page.on("request", lambda r: check(r.url))
         page.on("response", lambda r: check(r.headers.get("location")))
         page.on("framenavigated", lambda f: check(f.url))
-        self.prefer_eduid = True
+        self.prefer_eduid = False  # pick EPFL, not Switch edu-ID
         try:
             try:
                 page.goto(launch, timeout=60000)
@@ -500,7 +509,7 @@ class VideoBrowser:
                             _click_first(page, ["a[href*='auth/shibboleth']", "a[href*='Shibboleth.sso']",
                                                 "a[href*='auth/saml']", "a.login-identityprovider-btn",
                                                 "a:has(img[src*='switch' i])", "a:has-text('edu-ID')"])
-                    elif self._on_login_page(page):
+                    elif self._on_login_page(page) or WAYF_RE.search(url):
                         self._login_step(page, state)
                     else:
                         _click_first(page, [f"a[href^='{SCHEME}://']", "a[href*='launch.php'][href*='confirmed']"])
