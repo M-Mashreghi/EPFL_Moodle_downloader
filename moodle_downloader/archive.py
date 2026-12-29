@@ -160,7 +160,10 @@ class Archiver:
             self.seen[url] = path
             return path
 
-        title = self.safe_name(name or urlparse(url).netloc, 70)
+        # The page is saved as <folder>/<title>/<title>.mhtml: keep that under
+        # Windows' 260-character path limit.
+        room = (250 - len(str(folder)) - 16) // 2
+        title = self.safe_name(name or urlparse(url).netloc, max(20, min(70, room)))
         site_dir = self._dir_for(key, folder / title)
         self.renders += 1
         try:

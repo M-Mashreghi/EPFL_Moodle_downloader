@@ -102,6 +102,7 @@ class Capture:
         self.files = {}  # direct media url -> size
         self.cookie_file = None
         self.login_failed = False
+        self.entries = []  # [(url, title)] of the videos listed on a MediaSpace channel page
 
     def candidates(self):
         """URLs to try with yt-dlp, best first."""
@@ -368,6 +369,8 @@ class VideoBrowser:
 
             cap.final_url = page.url if not page.is_closed() else url
             cap.login_failed = page.is_closed() or self._on_login_page(page)
+            if not cap.login_failed and not cap.manifests and not cap.files:
+                cap.entries = self._list_entries(page)
             try:
                 cap.title = page.title()
             except Exception:
@@ -384,6 +387,36 @@ class VideoBrowser:
             except Exception:
                 pass
         return cap
+
+    def _list_entries(self, page) -> list:
+        """The videos a MediaSpace channel / category page lists, after
+        pressing its "Load More" button until nothing new appears."""
+        js = r"""() => { const m = {};
+          for (const a of document.querySelectorAll('a[href*="/media/"]')) {
+            const id = (a.href.match(/\/([01]_[a-z0-9]{8})(?:[\/?#]|$)/) || [])[1];
+            if (!id) continue;
+            const t = (a.getAttribute('aria-label') || a.title || a.innerText || '').trim().replace(/\s+/g, ' ');
+            if (!m[id]) m[id] = [a.href.split('?')[0], t];
+            else if (t.length > 2 && (!m[id][1] || t.length < m[id][1].length)) m[id][1] = t;
+          }
+          return Object.values(m); }"""
+        if not re.search(r"/(?:channel|category|playlist)/", page.url, re.I):
+            return []
+        found = []
+        try:
+            for _ in range(40):
+                found = page.evaluate(js) or []
+                more = page.locator("button:has-text('Load More'), a:has-text('Load More')").first
+                if not (more.count() and more.is_visible()):
+                    break
+                more.click(timeout=3000)
+                page.wait_for_timeout(2000)
+                if len(page.evaluate(js) or []) == len(found):
+                    break
+            found = page.evaluate(js) or found
+        except Exception:
+            pass
+        return [(u, t) for u, t in found]
 
     def _collect_dom(self, page, cap: Capture) -> None:
         js = """() => Array.from(document.querySelectorAll('video, video source, audio, audio source'))

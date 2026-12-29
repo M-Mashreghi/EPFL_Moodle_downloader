@@ -21,6 +21,7 @@ from .config import is_moodle_url, site_label
 from .organize import classify, write_course_index, write_root_index
 from .texts import CoursePage, has_text, text_hash
 from .tools import ffmpeg_path, js_runtimes
+from .kaltura import KalturaError, channel_name, clean_channel_url, entry_id, is_channel, media_info
 from .zoom import ZoomError, is_zoom_recording, recording_info
 
 INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -539,6 +540,15 @@ class Downloader:
             result = self.zoom_video(url, folder, name, key)
             if result:
                 return result
+        if entry_id(url):
+            result = self.kaltura_video(url, folder, name, key)
+            if result:
+                return result
+        elif is_channel(url):
+            if self.browser is None:
+                self.fail(url, name, "a MediaSpace channel: needs the browser to list its videos")
+                return "failed"
+            return self.protected_video(clean_channel_url(url), folder, name, key, probe)
         outname = ((safe_name(name, 80).replace("%", "%%") if name else "%(title).80B") + " [%(id)s].%(ext)s")
         try:
             try:
@@ -605,6 +615,62 @@ class Downloader:
         self.log(f"    + {target.name}")
         return "ok"
 
+    def kaltura_video(self, url: str, folder: Path, name, key: str):
+        """A MediaSpace (Kaltura) video, through Kaltura's API. Returns "ok",
+        "failed", or None to let yt-dlp / the browser try."""
+        try:
+            info = media_info(url, BROWSER_UA)
+        except KalturaError as e:
+            self.fail(url, name, str(e))
+            return "failed"
+        except requests.RequestException:
+            return None
+        if not info:
+            return None
+        title = name or info["title"]
+        def norm(t):
+            return re.sub(r"[^a-z0-9]", "", t.lower())
+        if info["title"] and name and norm(info["title"]) not in norm(name) \
+                and norm(name) not in norm(info["title"]):
+            title = f"{name} - {info['title']}"
+        eid = entry_id(url)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = self._unique_path(folder / (safe_name(title, 80) + f" [{eid}].{info['ext']}"), key)
+        part = target.with_name(target.name + ".part")
+        self.log(f"    downloading MediaSpace video {title} ({info['height']}p)")
+        try:
+            with requests.get(info["url"], stream=True, timeout=120, headers={"User-Agent": BROWSER_UA}) as r:
+                r.raise_for_status()
+                with open(part, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        f.write(chunk)
+            part.replace(target)
+        except Exception as e:
+            part.unlink(missing_ok=True)
+            self.fail(url, name, "MediaSpace video download failed: " + short_error(e))
+            return "failed"
+        self.state.mark(key, 1, target)
+        self.stats["videos"] += 1
+        self.log(f"    + {target.name}")
+        return "ok"
+
+    def channel_videos(self, url: str, entries, folder: Path, title: str) -> str:
+        """Every video of a MediaSpace channel, in a folder named after it.
+        The channel itself is not marked done, so new videos come next week."""
+        chan_dir = folder / safe_name(channel_name(title, url), 70)
+        self.log(f"    MediaSpace channel with {len(entries)} video(s): {chan_dir.name}")
+        results = []
+        for href, vtitle in entries:
+            key = "video:" + href
+            if self.state.done(key, 1):
+                self._relocate(key, chan_dir)
+                results.append("ok")
+                continue
+            results.append(self.kaltura_video(href, chan_dir, vtitle or None, key) or "failed")
+            if results[-1] == "failed" and href not in self.failures:
+                self.fail(href, vtitle, "MediaSpace did not give a video file for this entry")
+        return "ok" if results and all(r == "ok" for r in results) else ("failed" if results else "novideo")
+
     def protected_video(self, url: str, folder: Path, name, key: str, probe: bool) -> str:
         """A video behind Switch edu-ID / EPFL login: open it in the browser,
         sign in, catch the video stream and download it with the cookies."""
@@ -641,6 +707,8 @@ class Downloader:
             self.stats["videos"] += 1
             self.log(f"    + {Path(path).name}")
             return "ok"
+        if cap.entries:
+            return self.channel_videos(cap.final_url, cap.entries, folder, cap.title or name or "")
         if probe and (not tries or NO_VIDEO_RE.search(last)):
             self.state.mark("novideo:" + url, NOVIDEO_VERSION, None)
             return "novideo"

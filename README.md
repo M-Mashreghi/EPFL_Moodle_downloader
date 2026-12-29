@@ -245,6 +245,11 @@ The program tries every video it can find:
 - any other link a teacher added (a book on Amazon, a news article...): it is
   checked quietly for a video; if there is none, a copy of the page is kept
   instead and nothing is reported as failed
+- MediaSpace videos (mediaspace.epfl.ch/media/...): downloaded through
+  Kaltura's own API in the best quality up to 1080p, without a browser
+- MediaSpace channels (mediaspace.epfl.ch/channel/...): the browser signs in
+  and reads the channel's list of videos, then every video is downloaded into
+  a folder named after the channel; new videos are picked up on later runs
 - shared Google Drive folders are kept as a shortcut (`.url`), and Dropbox
   links to documents (PDF...) are downloaded as files
 
@@ -393,6 +398,7 @@ moodle_downloader/
   downloader.py  walks courses, downloads files/videos, writes the report
   tools.py       ffmpeg and JavaScript runtime for video downloads
   zoom.py        Zoom cloud recordings (new player page)
+  kaltura.py     MediaSpace / Kaltura videos and channels
   config.py      settings and Windows Credential Manager storage
 build.bat        builds the .exe
 run.py           entry point for PyInstaller
