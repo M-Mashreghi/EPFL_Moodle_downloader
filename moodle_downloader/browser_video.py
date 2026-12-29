@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from .auth import LoginError, _click_first, _fill_if_empty, _visible
+from .auth import LoginError, _click_first, _fill_if_empty, _visible, mfa_prompt, mfa_waiting
 from .config import browser_profile_dir, is_moodle_url
 
 # Pages that are a login step, not the video itself.
@@ -242,9 +242,13 @@ class VideoBrowser:
         page.wait_for_timeout(1500)
         return True
 
-    def _login_step(self, page, state: dict) -> None:
+    def _login_step(self, page, state: dict) -> str:
         if self._choose_organisation(page, state):
-            return
+            return None
+        # Two-step sign-in: show the Authenticator number, then just wait.
+        mfa = mfa_prompt(page, state, self.log)
+        if mfa:
+            return mfa
         url = page.url
         kind = "epfl" if MS_RE.search(url) else "eduid"
         user, password = self.get_credentials(kind)
@@ -329,10 +333,15 @@ class VideoBrowser:
                     break
                 if self._on_login_page(page):
                     landed = None
+                    mfa = None
                     try:
-                        self._login_step(page, state)
+                        mfa = self._login_step(page, state)
                     except Exception:
                         pass
+                    if mfa == "code" and headless:
+                        break  # a code has to be typed: go to the visible window
+                    if mfa_waiting(state):
+                        deadline = max(deadline, time.time() + 60)
                     page.wait_for_timeout(800)
                     continue
                 if landed is None:
@@ -446,6 +455,8 @@ class VideoBrowser:
                 self._login_step(page, state)
             except Exception:
                 pass
+            if mfa_waiting(state):
+                deadline = max(deadline, time.time() + 60)
             page.wait_for_timeout(800)
         if page.is_closed():
             return None
@@ -522,6 +533,8 @@ class VideoBrowser:
             deadline = time.time() + timeout
             last_url, since, reopened, probed = None, time.time(), 0, 0.0
             while "raw" not in found and time.time() < deadline and not page.is_closed():
+                if mfa_waiting(state):
+                    deadline = max(deadline, time.time() + 60)
                 try:
                     url = page.url
                     if url != last_url:
@@ -546,7 +559,7 @@ class VideoBrowser:
                     elif self._on_login_page(page) or WAYF_RE.search(url):
                         typing = _visible(page, "input[type=password]") or _visible(page, "input[type=email]") \
                             or _visible(page, "input[type=text]") or _visible(page, "input[inputmode=numeric]")
-                        if not typing and stuck > 30 and reopened < 3:
+                        if not typing and stuck > 30 and reopened < 3 and not mfa_waiting(state):
                             # Still stuck after the password: the sign-in itself is
                             # done (the Switch session exists), so start over from
                             # the app link; it now goes straight through.
