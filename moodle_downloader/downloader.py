@@ -15,12 +15,13 @@ from urllib.parse import quote, urlparse, unquote
 import requests
 
 from .api import MoodleClient, MoodleError
-from .archive import Archiver, is_archivable, MAX_FILE_MB
+from .archive import Archiver, doc_ext, is_archivable, MAX_FILE_MB
 from .browser_video import BROWSER_UA, needs_login
 from .config import is_moodle_url, site_label
 from .organize import classify, write_course_index, write_root_index
 from .texts import CoursePage, has_text, text_hash
 from .tools import ffmpeg_path, js_runtimes
+from .zoom import ZoomError, is_zoom_recording, recording_info
 
 INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -35,7 +36,18 @@ MEDIA_EXT = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".wmv", ".flv", ".
              ".mpg", ".mpeg", ".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac"}
 # yt-dlp errors that just mean "this page has no video", not a real failure.
 NO_VIDEO_RE = re.compile(r"Unsupported URL|No video formats found|does not contain|not a video|"
-                         r"no suitable|Unable to extract", re.I)
+                         r"no suitable|Unable to extract|No video metadata|no video found|"
+                         r"unusual and will be skipped", re.I)
+# Sites that only host videos: a link there is a video, and a failure is worth
+# reporting. Links to any other site (a shop, a newspaper, a cloud folder) are
+# only checked quietly for a video, and otherwise kept as a website copy.
+VIDEO_HOST_RE = re.compile(
+    r"^https?://(?:[\w-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com|vimeo\.com|"
+    r"zoom\.us/rec|tube\.switch\.ch|switchtube\.ch|mediaspace\.[\w.-]+|kaltura\.com|"
+    r"panopto\.(?:com|eu)|dailymotion\.com|loom\.com|streamable\.com|wistia\.(?:com|net)|"
+    r"twitch\.tv|ted\.com/talks|mediaserver\.[\w.-]+|video\.[\w-]+\.ch)", re.I)
+DRIVE_FOLDER_RE = re.compile(r"^https?://drive\.google\.com/drive/(?:u/\d+/)?folders/", re.I)
+TOKEN_IN_TEXT = re.compile(r"[?&]token=[0-9a-zA-Z]+")
 # Errors that may mean "you must sign in first".
 AUTH_RE = re.compile(r"HTTP Error 40[13]|login|log in|sign in|signin|authenticat|Unsupported URL|"
                      r"Unable to extract|No video formats|Unable to download webpage", re.I)
@@ -87,8 +99,48 @@ def is_video_site(url: str) -> bool:
     return any(ie.suitable(url) for ie in _extractors)
 
 
+def is_video_host(url: str) -> bool:
+    return bool(VIDEO_HOST_RE.match(url) or YOUTUBE_RE.search(url))
+
+
+def is_drive_folder(url: str) -> bool:
+    return bool(DRIVE_FOLDER_RE.match(url))
+
+
+def direct_doc_url(url: str) -> str:
+    """A Dropbox share link shows a preview page; dl=1 gives the file itself."""
+    if re.match(r"https?://(?:www\.)?dropbox\.com/", url, re.I):
+        if re.search(r"[?&]dl=0", url):
+            return re.sub(r"([?&])dl=0", r"\1dl=1", url)
+        if "dl=1" not in url:
+            return url + ("&" if "?" in url else "?") + "dl=1"
+    return url
+
+
+def canonical_file(url: str) -> str:
+    """One name for the different spellings of the same Moodle file link."""
+    url = strip_token(url)
+    url = re.sub(r"[?&]forcedownload=1\b", "", url)
+    return url.replace("/webservice/pluginfile.php", "/pluginfile.php", 1)
+
+
+MAX_PATH = 250  # Windows can't open longer paths in most programs
+
+
+def fit_path(path: Path, reserve: int = 5) -> Path:
+    """Shorten the file name so the full path stays under Windows' limit
+    (reserve: room for ".part" or " (2)")."""
+    over = len(str(path)) + reserve - MAX_PATH
+    if over <= 0:
+        return path
+    stem, suffix = path.stem, path.suffix
+    keep = max(20, len(stem) - over)
+    return path.with_name(stem[:keep].rstrip(" .") + suffix)
+
+
 def short_error(e) -> str:
     msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "").strip()
+    msg = TOKEN_IN_TEXT.sub("", msg)  # never show the private Moodle token
     msg = msg.split("; please report")[0].split("\n")[0]
     msg = re.sub(r"^\[[\w:]+\] [\w-]+: ", "", msg)  # "[youtube] abc123: "
     msg = re.sub(r" \(caused by .*$", "", msg)
@@ -160,6 +212,12 @@ class Downloader:
         self.failures = {}  # url -> (course, section, name, reason)
         self.tried = set()  # video keys attempted in this run
         self.pages = {}  # cmid -> Page content, for the current course
+        # Moodle files already saved, by canonical link: a page's video is
+        # listed once as a page file and once inside the page's text.
+        self.saved_files = {}
+        for k, v in self.state.items.items():
+            if k.startswith("http") and v.get("path"):
+                self.saved_files[canonical_file(k)] = v["path"]
         if websites:
             self.archiver = Archiver(self.state, browser, log=log, download=self.download_external,
                                      safe_name=safe_name)
@@ -170,6 +228,7 @@ class Downloader:
             return
         self.stats["failed"] += 1
         name = name or self.where[2] or "item"
+        reason = TOKEN_IN_TEXT.sub("", reason)
         self.failures[url] = (self.where[0], self.where[1], name, reason)
         self.log(f"    ! could not download {name}: {reason}\n      {url}")
 
@@ -202,6 +261,7 @@ class Downloader:
         self.log(f"    > {target.relative_to(self.dest)}")
 
     def _unique_path(self, path: Path, key: str) -> Path:
+        path = fit_path(path, reserve=10)
         previous = self.state.path_for(key)
         if previous and previous.parent == path.parent:
             return previous
@@ -232,24 +292,42 @@ class Downloader:
             return
         if key in self.failures:
             return
+        if version == "embedded" and key not in self.state.items:
+            other = self.saved_files.get(canonical_file(key))
+            if other and Path(other).exists():
+                return  # the same file, already saved under its other link
         existed = key in self.state.items
         folder.mkdir(parents=True, exist_ok=True)
         target = self._unique_path(folder / safe_name(filename, 120), key)
         part = target.with_name(target.name + ".part")
         try:
             with self.client.session.get(self.client.file_url(url), stream=True, timeout=120) as r:
+                if r.status_code == 404:
+                    raise MoodleError("the file is no longer on Moodle (the course page links to a "
+                                      "file that was deleted or renamed)")
                 r.raise_for_status()
                 ctype = r.headers.get("content-type", "")
                 if "application/json" in ctype:
-                    raise MoodleError(r.text[:200])
-                with open(part, "wb") as f:
-                    for chunk in r.iter_content(1 << 16):
-                        f.write(chunk)
+                    # Either a Moodle error, or a file that is JSON (a notebook...).
+                    body = r.content
+                    try:
+                        err = json.loads(body)
+                    except ValueError:
+                        err = None
+                    if isinstance(err, dict) and ("exception" in err or "errorcode" in err):
+                        raise MoodleError(err.get("message") or err.get("errorcode"))
+                    with open(part, "wb") as f:
+                        f.write(body)
+                else:
+                    with open(part, "wb") as f:
+                        for chunk in r.iter_content(1 << 16):
+                            f.write(chunk)
             part.replace(target)
         except Exception as e:
             self.fail(url, filename, short_error(e))
             part.unlink(missing_ok=True)
             return
+        self.saved_files[canonical_file(key)] = str(target)
         self.state.mark(key, version, target)
         self.stats["updated" if existed else "new"] += 1
         self.log(f"    {'~' if existed else '+'} {target.relative_to(self.dest)}")
@@ -409,6 +487,9 @@ class Downloader:
         }
         if ffmpeg:
             opts["ffmpeg_location"] = ffmpeg
+        room = MAX_PATH - 15 - len(str(folder))
+        if room < 160:
+            opts["trim_file_name"] = max(30, room)  # keep the full path under Windows' limit
         opts.update(extra or {})
         folder.mkdir(parents=True, exist_ok=True)
         with YoutubeDL(opts) as ydl:
@@ -454,9 +535,20 @@ class Downloader:
             return "skipped"
         if not probe:
             self.log(f"    downloading video {url}")
+        if is_zoom_recording(url):
+            result = self.zoom_video(url, folder, name, key)
+            if result:
+                return result
         outname = ((safe_name(name, 80).replace("%", "%%") if name else "%(title).80B") + " [%(id)s].%(ext)s")
         try:
-            path = self._ytdlp(url, folder, outname)
+            try:
+                path = self._ytdlp(url, folder, outname)
+            except Exception as e:
+                if not (m and "403" in str(e)):
+                    raise
+                # YouTube sometimes refuses one player's stream links: ask as other players.
+                path = self._ytdlp(url, folder, outname, {"extractor_args": {
+                    "youtube": {"player_client": ["tv_simply", "web_safari", "mweb"]}}})
         except Exception as e:
             reason = short_error(e)
             no_video = probe and (NO_VIDEO_RE.search(reason) or
@@ -472,6 +564,45 @@ class Downloader:
         self.state.mark(key, 1, path if Path(path).exists() else None)
         self.stats["videos"] += 1
         self.log(f"    + {Path(path).name}")
+        return "ok"
+
+    def zoom_video(self, url: str, folder: Path, name, key: str):
+        """A Zoom cloud recording, read from Zoom's new player page (yt-dlp
+        can't read that page yet). Returns "ok" or "failed", or None to let
+        yt-dlp try."""
+        try:
+            info = recording_info(url, BROWSER_UA)
+        except ZoomError as e:
+            if self.browser is not None and re.search(r"sign.?in|log.?in|authenticat", str(e), re.I):
+                return self.protected_video(url, folder, name, key, probe=False)
+            self.fail(url, name, str(e))
+            return "failed"
+        except requests.RequestException:
+            return None
+        if not info:
+            return None
+        title = name or info["title"] or "Zoom recording"
+        if info["title"] and name and info["title"].lower() not in name.lower():
+            title = f"{name} - {info['title']}"
+        tag = hashlib.md5(url.encode()).hexdigest()[:8]
+        folder.mkdir(parents=True, exist_ok=True)
+        target = self._unique_path(folder / (safe_name(title, 80) + f" [{tag}].mp4"), key)
+        part = target.with_name(target.name + ".part")
+        try:
+            with info["session"].get(info["play_url"], stream=True, timeout=120,
+                                     headers={"Referer": info["referer"]}) as r:
+                r.raise_for_status()
+                with open(part, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        f.write(chunk)
+            part.replace(target)
+        except Exception as e:
+            part.unlink(missing_ok=True)
+            self.fail(url, name, "Zoom video download failed: " + short_error(e))
+            return "failed"
+        self.state.mark(key, 1, target)
+        self.stats["videos"] += 1
+        self.log(f"    + {target.name}")
         return "ok"
 
     def protected_video(self, url: str, folder: Path, name, key: str, probe: bool) -> str:
@@ -510,7 +641,7 @@ class Downloader:
             self.stats["videos"] += 1
             self.log(f"    + {Path(path).name}")
             return "ok"
-        if probe and not tries:
+        if probe and (not tries or NO_VIDEO_RE.search(last)):
             self.state.mark("novideo:" + url, NOVIDEO_VERSION, None)
             return "novideo"
         self.fail(url, name, last)
@@ -533,6 +664,13 @@ class Downloader:
                 name = unquote(urlparse(url).path.rsplit("/", 1)[-1]) or "file"
                 self.download_file(url, self.typed(folder, name), name, version="embedded")
         iframes = {u for u in IFRAME_RE.findall(text)}
+        labels = {}
+        for url, label in A_TAG_RE.findall(text):
+            label = re.sub(r"<[^>]+>|\s+", " ", label).strip()
+            if len(label) < 3 or label.startswith("http"):
+                label = urlparse(url).netloc + urlparse(url).path.rstrip("/")
+            labels.setdefault(url.split("#")[0], label)
+        videos = set()  # links that are (or were tried as) videos, not web pages
         for url in LINK_RE.findall(text):
             url = url.split("#")[0]
             if url in done or is_moodle_url(url) or YOUTUBE_RE.search(url):
@@ -540,23 +678,27 @@ class Downloader:
             done.add(url)
             if is_media_file(url):
                 self.download_direct(url, folder)
-            elif is_video_site(url):
+                videos.add(url)
+            elif is_drive_folder(url):
+                # A shared Google Drive folder (often for uploading work): keep the link.
+                self.save_link(url, folder, labels.get(url) or "Google Drive folder")
+                videos.add(url)
+            elif doc_ext(url):
+                continue  # a document (PDF...): saved with the website copies below
+            elif is_video_host(url):
                 self.download_video(url, folder)
-            elif url in iframes:
-                # An embedded player we don't know: try it, quietly.
-                self.download_video(url, folder, probe=True)
+                videos.add(url)
+            elif is_video_site(url) or url in iframes:
+                # A page that may hold a video (news site, embedded player...):
+                # try it quietly, and keep a copy of the page if it has none.
+                if self.download_video(url, folder, probe=True) == "ok" or url in iframes:
+                    videos.add(url)
         # Ordinary links to other websites: keep a copy of the page.
         if self.archiver is not None:
-            for url, label in A_TAG_RE.findall(text):
-                url = url.split("#")[0]
-                if is_moodle_url(url) or YOUTUBE_RE.search(url) or is_media_file(url) or url in iframes:
+            for url, label in labels.items():
+                if is_moodle_url(url) or YOUTUBE_RE.search(url) or url in videos or is_video_host(url):
                     continue
-                if is_video_site(url):
-                    continue
-                label = re.sub(r"<[^>]+>|\s+", " ", label).strip()
-                if len(label) < 3 or label.startswith("http"):
-                    label = urlparse(url).netloc + urlparse(url).path.rstrip("/")
-                self.archive_site(url, folder, label)
+                self.archive_site(direct_doc_url(url), folder, label)
 
     # ---- modules -------------------------------------------------------
     def handle_files(self, contents, folder: Path, sort_names=None) -> None:
@@ -608,10 +750,12 @@ class Downloader:
                         self.save_link(link, section_dir, name)
                 elif is_media_file(link):
                     self.download_direct(link, section_dir)
+                elif is_drive_folder(link):
+                    self.save_link(link, section_dir, name)
                 else:
                     # Any external link might hold a video: let yt-dlp try,
                     # and keep a shortcut whenever no video was saved.
-                    known = YOUTUBE_RE.search(link) or is_video_site(link)
+                    known = is_video_host(link)
                     suffix = Path(urlparse(link).path).suffix.lower()
                     if not known and suffix not in ("", ".html", ".htm", ".php", ".aspx", ".jsp"):
                         result = "novideo"  # a document link, e.g. .pdf
@@ -619,7 +763,8 @@ class Downloader:
                         result = self.download_video(link, section_dir, name=name, probe=not known)
                     if result != "ok":
                         self.save_link(link, section_dir, name)
-                        archived = self.archive_site(link, section_dir, name)
+                        if not known:
+                            archived = self.archive_site(direct_doc_url(link), section_dir, name)
             links = [c.get("fileurl") for c in contents if c.get("fileurl")]
             self.note(mod, description, link=links[0] if links else "", archived=archived)
             self.from_html(description, section_dir)
@@ -769,7 +914,7 @@ class Downloader:
             self.from_html(r.text, folder)
             self.state.mark(key, version, None)
         except Exception as e:
-            self.log(f"    ! could not read page {url}: {e}")
+            self.log(f"    ! could not read page {strip_token(url)}: {short_error(e)}")
 
     # ---- top level -----------------------------------------------------
     def run(self, only=None, courses=None, groups=None) -> dict:
