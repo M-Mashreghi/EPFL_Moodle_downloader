@@ -12,7 +12,7 @@ from .api import MoodleClient, InvalidToken
 from .auth import LoginError, token_via_browser, token_via_password
 from .browser_video import VideoBrowser
 from .downloader import Downloader
-from .gui import filter_courses, pick_courses
+from .gui import filter_courses, pick_courses, site_enabled
 
 TASK_NAME = "EPFL Moodle Downloader"
 
@@ -356,8 +356,8 @@ def main(argv=None) -> int:
             finally:
                 browser.show = args.show_browser
 
-        if cfg.get("unil"):
-            load_unil()
+        if cfg.get("unil") and (interactive or site_enabled("unil", cfg)):
+            load_unil()  # the weekly run skips the UNIL sign-in when UNIL is unticked
         gui_done = False
         if interactive and not args.no_gui and not args.course:
             before = dict(cfg.get("schedule") or {})

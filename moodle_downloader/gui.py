@@ -4,6 +4,8 @@ The choice is saved in config.json and reused by the weekly run:
   selected_courses  ids of the ticked courses
   known_courses     ids of every course seen in the picker
   include_new       tick courses that appear later (new semester) by default
+  update_sites      {"epfl": bool, "unil": bool}: which Moodle sites to update
+                    (unticking one keeps its course choice, it's just skipped)
 EPFL courses are saved by their Moodle id, courses of other sites as
 "unil:<id>" (course["_site"] says which Moodle a course comes from).
 """
@@ -36,8 +38,12 @@ def is_selected(course: dict, cfg: dict) -> bool:
     return cid not in cfg.get("known_courses", []) and cfg.get("include_new", True)
 
 
+def site_enabled(site: str, cfg: dict) -> bool:
+    return (cfg.get("update_sites") or {}).get(site, True)
+
+
 def filter_courses(courses, cfg):
-    return [c for c in courses if is_selected(c, cfg)]
+    return [c for c in courses if is_selected(c, cfg) and site_enabled(course_site(c), cfg)]
 
 
 def is_past(course: dict) -> bool:
@@ -87,6 +93,15 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None, unil_status: 
               font=("Segoe UI", 11, "bold")).pack(anchor="w")
     ttk.Label(top, text="Your choice is remembered and used by the weekly automatic run.",
               foreground="#555").pack(anchor="w", pady=(2, 8))
+
+    site_on = {site: tk.BooleanVar(value=site_enabled(site, cfg)) for site in sites}
+    if len(sites) > 1:
+        site_row = ttk.Frame(top)
+        site_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(site_row, text="Update:", font=("Segoe UI", 10, "bold")).pack(side="left")
+        for site in sites:
+            ttk.Checkbutton(site_row, text=f"{SITE_HEADINGS.get(site, site.upper()).split(' (')[0]} courses",
+                            variable=site_on[site], command=lambda: refresh()).pack(side="left", padx=(8, 0))
 
     search_row = ttk.Frame(top)
     search_row.pack(fill="x")
@@ -138,15 +153,23 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None, unil_status: 
         for h in headers.values():
             h.pack_forget()
         for c, var, cb in rows:
+            on = site_on[course_site(c)].get()
+            cb.configure(state="normal" if on else "disabled")
             if not q or q in (course_title(c) + " " + (c.get("shortname") or "")).lower():
                 h = headers.get(course_site(c))
                 if len(sites) > 1 and h is not None and not h.winfo_manager():
+                    h.configure(text=SITE_HEADINGS.get(course_site(c), course_site(c).upper())
+                                + ("" if on else "   (not updated this time)"))
                     h.pack(fill="x", padx=2, pady=(8, 2))
                 cb.pack(fill="x", padx=6, pady=1)
-        count.set(f"{sum(v.get() for _, v, _ in rows)} of {len(rows)} selected")
+        update_count()
 
     count = tk.StringVar()
     query.trace_add("write", refresh)
+
+    def update_count():
+        n = sum(v.get() for c, v, _ in rows if site_on[course_site(c)].get())
+        count.set(f"{n} of {len(rows)} selected")
 
     def set_all(value, only_current=False):
         q = query.get().strip().lower()
@@ -157,7 +180,7 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None, unil_status: 
         refresh()
 
     for _, var, _ in rows:
-        var.trace_add("write", lambda *a: count.set(f"{sum(v.get() for _, v, _ in rows)} of {len(rows)} selected"))
+        var.trace_add("write", lambda *a: update_count())
 
     if unil_status != "ok":
         # UNIL Moodle is off or its sign-in failed: say so, with a button.
@@ -239,8 +262,10 @@ def pick_courses(courses, cfg: dict, schedule_active: bool = None, unil_status: 
         return "unil"
     if not result["ok"]:
         return None
-    chosen = [c for c, var, _ in rows if var.get()]
-    cfg["selected_courses"] = [course_key(c) for c in chosen]
+    ticked = [c for c, var, _ in rows if var.get()]
+    cfg["selected_courses"] = [course_key(c) for c in ticked]
+    cfg["update_sites"] = {**(cfg.get("update_sites") or {}), **{s: v.get() for s, v in site_on.items()}}
+    chosen = [c for c in ticked if site_on[course_site(c)].get()]
     cfg["known_courses"] = sorted({*cfg.get("known_courses", []), *(course_key(c) for c in courses)}, key=str)
     cfg["include_new"] = include_new.get()
     cfg["videos"] = videos.get()

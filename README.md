@@ -169,6 +169,10 @@ so nothing extra needs to be saved.
   remembered for the weekly runs.
 - If UNIL sign-in fails, EPFL courses are still downloaded and UNIL is tried
   again on the next run.
+- **Update: EPFL courses / UNIL courses** at the top of the course picker
+  lets you update only one of the two. Unticking one greys out its courses
+  (your ticks are kept) and the weekly run skips it too, including the UNIL
+  sign-in.
 
 ### Text on the course page
 
@@ -234,12 +238,20 @@ The program tries every video it can find:
 - YouTube links and embedded YouTube players
 - MediaSpace (mediaspace.epfl.ch) and other sites behind the SWITCHaai
   "select your organisation" page and Switch edu-ID (see below)
-- Zoom recording links (zoom.us/rec/...), including EPFL ones that need
-  the EPFL sign-in
-- links to about 1800 other video sites (Vimeo, Zoom recordings,
-  SwitchTube, direct `.mp4` links, and more)
-- any other link a teacher added: if the page contains a video, it's
-  downloaded; if not, a shortcut (`.url`) to the page is saved instead
+- Zoom recording links (zoom.us/rec/...), read from Zoom's new player page
+  (yt-dlp can't read it yet), including EPFL ones that need the EPFL sign-in
+- links to about 1800 other video sites (Vimeo, SwitchTube, direct `.mp4`
+  links, and more)
+- any other link a teacher added (a book on Amazon, a news article...): it is
+  checked quietly for a video; if there is none, a copy of the page is kept
+  instead and nothing is reported as failed
+- MediaSpace videos (mediaspace.epfl.ch/media/...): downloaded through
+  Kaltura's own API in the best quality up to 1080p, without a browser
+- MediaSpace channels (mediaspace.epfl.ch/channel/...): the browser signs in
+  and reads the channel's list of videos, then every video is downloaded into
+  a folder named after the channel; new videos are picked up on later runs
+- shared Google Drive folders are kept as a shortcut (`.url`), and Dropbox
+  links to documents (PDF...) are downloaded as files
 
 Videos are saved up to 1080p. ffmpeg is built in. The first YouTube download
 may take an extra minute while the program sets up a small JavaScript helper
@@ -300,7 +312,9 @@ Common reasons:
 | `Private video`, `Video unavailable` | The video was removed or made private. Nothing to fix on your side. |
 | `Sign in to confirm your age` / `you're not a bot` | YouTube wants a signed-in browser. Open the link and watch or download it manually. |
 | `needs a Switch edu-ID login that didn't finish` | Double-click the program and sign in in the browser window that opens, or save your edu-ID login with `--eduid`. |
-| `HTTP Error 403` / `401` | The site needs a login the program doesn't have (for example, some Zoom recordings). Open the link in your browser. |
+| `HTTP Error 403` / `401` | The site needs a login the program doesn't have. Open the link in your browser. |
+| `this Zoom recording no longer exists` | The teacher deleted the recording or it expired. Nothing to fix on your side. |
+| `the file is no longer on Moodle` | The course page links to a file the teacher deleted or renamed. Nothing to fix on your side. |
 | `Unable to connect`, timeouts | Network problem. It will retry next run. |
 | `could not read course` | Moodle refused access to that course, often an old or hidden course. |
 
@@ -383,6 +397,8 @@ moodle_downloader/
   api.py         Moodle web-service client
   downloader.py  walks courses, downloads files/videos, writes the report
   tools.py       ffmpeg and JavaScript runtime for video downloads
+  zoom.py        Zoom cloud recordings (new player page)
+  kaltura.py     MediaSpace / Kaltura videos and channels
   config.py      settings and Windows Credential Manager storage
 build.bat        builds the .exe
 run.py           entry point for PyInstaller
