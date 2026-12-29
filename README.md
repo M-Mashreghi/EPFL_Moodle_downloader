@@ -79,11 +79,14 @@ courses you want and click **Start download**. The first run can take a long
 time if your courses have many videos. Leave the window open until it
 says **Done**.
 
-> **Two-factor authentication (2FA):** if EPFL asks for a second factor,
-> the hidden sign-in can't finish on its own. After about two minutes a
-> browser window opens. Complete the 2FA there (for example, approve it in
-> your authenticator app), and the download continues. You only need to do
-> this when the saved login expires.
+> **Two-factor authentication (2FA):** when Microsoft asks you to type a
+> number into the Microsoft Authenticator app, the program shows that number
+> in its window (in a framed line, "type this number: 47") and in a small
+> pop-up, even while the browser is hidden. Type it on your phone and approve:
+> the download continues by itself. A plain "approve the request" prompt is
+> shown the same way. If Microsoft asks for a typed code instead, a browser
+> window opens where you enter it. You only need to do this when the saved
+> login expires.
 
 ### 3. Every week after that
 
