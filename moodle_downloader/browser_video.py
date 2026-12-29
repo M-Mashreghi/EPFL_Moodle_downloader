@@ -137,13 +137,17 @@ class VideoBrowser:
     # ---- browser lifecycle -------------------------------------------
     def _open(self, headless: bool):
         if self._ctx is not None and self._headless == headless:
-            return self._ctx
+            try:
+                self._ctx.pages  # noqa: B018  (raises when the browser died)
+                return self._ctx
+            except Exception:
+                self._ctx = None
         self.close()
         from playwright.sync_api import sync_playwright
         import os
         self._pw = sync_playwright().start()
         profile = str(browser_profile_dir())
-        kwargs = dict(headless=headless, accept_downloads=False, viewport={"width": 1280, "height": 800})
+        kwargs = dict(headless=headless, accept_downloads=True, viewport={"width": 1280, "height": 800})
         custom = os.environ.get("MOODLE_DL_BROWSER")
         errors = []
         attempts = [{"executable_path": custom}] if custom else \
@@ -151,6 +155,8 @@ class VideoBrowser:
         for extra in attempts:
             try:
                 self._ctx = self._pw.chromium.launch_persistent_context(profile, **kwargs, **extra)
+                # Closed window or crashed browser: open a new one next time.
+                self._ctx.on("close", lambda *_: setattr(self, "_ctx", None))
                 break
             except Exception as e:
                 errors.append(f"{extra or 'chromium'}: {str(e).splitlines()[0]}")
@@ -466,13 +472,65 @@ class VideoBrowser:
                 self.close()  # back to a hidden window for the next videos
         return cap
 
+    def _new_page(self, headless: bool):
+        """A new tab; reopens the browser once if it was closed meanwhile."""
+        try:
+            return self._open(headless).new_page()
+        except Exception as e:
+            if "closed" not in str(e).lower():
+                raise
+            self.close()
+            return self._open(headless).new_page()
+
+    # ---- documents a site refuses to plain downloads ---------------------
+    def download(self, url: str, target: Path, timeout: int = 180) -> None:
+        """Download a file the way a person would: open the site first (some
+        sites only serve files to a real browser that has visited them), then
+        click a link to the file. Raises when it doesn't work."""
+        import base64
+        page = self._new_page(not self.show if self._headless is None else self._headless)
+        try:
+            p = urlparse(url)
+            try:
+                page.goto(f"{p.scheme}://{p.netloc}/", wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(2000)
+            except Exception:
+                pass
+            try:
+                with page.expect_download(timeout=timeout * 1000) as d:
+                    page.evaluate("""u => { const a = document.createElement('a'); a.href = u;
+                                            a.download = ''; document.body.appendChild(a); a.click(); }""", url)
+                dl = d.value
+                if dl.failure():
+                    raise RuntimeError(dl.failure())
+                dl.save_as(str(target))
+                return
+            except Exception as first:
+                if page.is_closed():
+                    raise
+                # The link opened in the page instead: fetch it from the page.
+                data = page.evaluate("""async u => { const r = await fetch(u, {credentials: 'include'});
+                    if (!r.ok) return 'HTTP ' + r.status;
+                    const b = new Uint8Array(await r.arrayBuffer());
+                    if (b.length > 200 * 1024 * 1024) return 'too large';
+                    let s = ''; for (let i = 0; i < b.length; i += 32768)
+                        s += String.fromCharCode.apply(null, b.subarray(i, i + 32768));
+                    return {b64: btoa(s)}; }""", url)
+                if not isinstance(data, dict):
+                    raise RuntimeError(f"browser download failed ({data}; {str(first).splitlines()[0][:120]})")
+                target.write_bytes(base64.b64decode(data["b64"]))
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+
     # ---- plain pages (website archive) -----------------------------------
     def open_page(self, url: str, timeout: int = 45):
         """Open a web page in the hidden browser, signing in when it lands on
         a Switch edu-ID / EPFL login page. Returns the page (close it after),
         or None when the login did not finish."""
-        ctx = self._open(not self.show if self._headless is None else self._headless)
-        page = ctx.new_page()
+        page = self._new_page(not self.show if self._headless is None else self._headless)
         self.last_status = 0
         try:
             resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)

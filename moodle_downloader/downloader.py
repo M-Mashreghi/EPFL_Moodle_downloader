@@ -402,13 +402,32 @@ class Downloader:
             part.replace(target)
         except Exception as e:
             part.unlink(missing_ok=True)
-            self.log(f"    ! could not download {url}: {short_error(e)}")
-            self.state.mark(key, 0, None)  # tried; retried on a later run
-            return None
+            if self.browser is None or "larger than" in str(e) or not self._browser_download(url, part):
+                self.log(f"    ! could not download {url}: {short_error(e)}")
+                self.state.mark(key, 0, None)  # tried; retried on a later run
+                return None
+            part.replace(target)
         self.state.mark(key, 1, target)
         self.stats["new"] += 1
         self.log(f"    + {target.relative_to(self.dest)}")
         return target
+
+    def _browser_download(self, url: str, part: Path) -> bool:
+        """Second try for a document the site refused to the program (403,
+        no answer...): download it through the browser, like a person would."""
+        self.log(f"    the site refused the download, trying through the browser: {url}")
+        try:
+            self.browser.download(url, part)
+        except Exception as e:
+            part.unlink(missing_ok=True)
+            self.log(f"    (browser download failed too: {short_error(e)})")
+            return False
+        head = part.read_bytes()[:512].lower() if part.exists() else b""
+        if not head or b"<html" in head or b"<!doctype html" in head:
+            part.unlink(missing_ok=True)  # a block page, not the document
+            self.log("    (the browser only got a web page, not the document)")
+            return False
+        return True
 
     def archive_site(self, url: str, folder: Path, name: str = None):
         """Keep a copy of a linked website (see archive.py). Returns the path."""
